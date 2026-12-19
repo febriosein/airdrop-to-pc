@@ -1,0 +1,23 @@
+[package]
+name = "qd-fuzz"
+description = "Badan fuzzing untuk parser QuickDrop (dipakai cargo-fuzz dan uji asap di stable)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qd-quickshare = { path = "../qd-quickshare" }
+qd-security = { path = "../qd-security" }
+qd-ble = { path = "../qd-ble" }
+arbitrary = { version = "1", features = ["derive"] }
+prost = "0.13"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "io-util", "macros", "test-util"] }
+
+[dev-dependencies]
+rand = "0.8"

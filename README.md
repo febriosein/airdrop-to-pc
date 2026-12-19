@@ -1,5 +1,7 @@
 # QuickDrop
 
+[![CI](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml/badge.svg)](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml)
+
 Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
 Rencana lengkap ada di [PLAN.md](PLAN.md).
 
@@ -14,6 +16,8 @@ Rencana lengkap ada di [PLAN.md](PLAN.md).
 | `crates/qd-iosbridge` | Jembatan HTTP untuk iPhone/iPad: Pintasan dan halaman Safari via QR |
 | `crates/qd-ble` | Bluetooth LE: klasifikasi iklan, scan, dan uji publish (WinRT) |
 | `crates/qd-direct` | Mode langsung: hotspot Wi-Fi Direct legacy dari PC (WinRT) |
+| `crates/qd-fuzz` | Badan fuzzing untuk parser dan sesi penerima (dipakai `fuzz/` dan uji asap) |
+| `fuzz/` | Target cargo-fuzz (nightly, Linux) |
 | `apps/qd-cli` | CLI `qd` untuk spike dan pengujian |
 | `docs/spikes` | Hasil dan panduan uji setiap spike Fase 0 |
 | `docs/adr` | Catatan keputusan arsitektur |
@@ -27,8 +31,10 @@ cargo test --workspace
 ```
 
 ```powershell
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+CI GitHub Actions menjalankan pemeriksaan yang sama di Windows, test crate protokol di Linux, dan fuzzing (cargo-fuzz) setiap push dan setiap hari. Detail target fuzz dan temuannya: [docs/fuzzing.md](docs/fuzzing.md).
 
 ## Menerima file dari Android
 

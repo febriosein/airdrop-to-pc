@@ -6,8 +6,11 @@ members = [
     "crates/qd-iosbridge",
     "crates/qd-ble",
     "crates/qd-direct",
+    "crates/qd-fuzz",
     "apps/qd-cli",
 ]
+# cargo-fuzz targets live in their own workspace (nightly only).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.1"
@@ -21,3 +24,8 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+# Optimize dependencies (crypto especially) in dev/test builds, so tests and
+# fuzz smoke runs stay fast. Our own crates stay unoptimized for debugging.
+[profile.dev.package."*"]
+opt-level = 2

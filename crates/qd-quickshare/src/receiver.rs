@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use prost::Message;
 use qd_security::{IncomingFile, is_potentially_dangerous, sanitize_file_name};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{debug, warn};
@@ -277,6 +277,9 @@ impl Receiver {
                 warn!(%peer, "terlalu banyak koneksi, ditolak");
                 continue;
             };
+            if let Err(e) = stream.set_nodelay(true) {
+                debug!(%peer, "set_nodelay gagal: {e}");
+            }
             let shared = shared.clone();
             tokio::spawn(async move {
                 shared.handler.on_event(ReceiverEvent::Connected { peer });
@@ -300,16 +303,33 @@ struct Shared {
     handler: Arc<dyn ReceiverHandler>,
 }
 
+type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
+type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// Runs one receiving session over any byte stream, without a listener or
+/// mDNS. Used by tests and fuzzing; real connections go through
+/// [`Receiver::run`].
+#[doc(hidden)]
+pub async fn serve_connection<S>(
+    stream: S,
+    peer: SocketAddr,
+    config: ReceiverConfig,
+    handler: Arc<dyn ReceiverHandler>,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let shared = Shared { config, handler };
+    handle_connection(stream, peer, &shared).await.map(|_| ())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Completed,
     Declined,
 }
 
-async fn read_pre_auth(
-    rd: &mut OwnedReadHalf,
-    stage: &'static str,
-) -> Result<Vec<u8>, SessionError> {
+async fn read_pre_auth(rd: &mut BoxRead, stage: &'static str) -> Result<Vec<u8>, SessionError> {
     timeout(
         HANDSHAKE_STEP_TIMEOUT,
         read_frame(rd, MAX_PRE_AUTH_FRAME_LEN),
@@ -332,13 +352,17 @@ fn decode_v1(raw: &[u8], expected: FrameType) -> Result<conn::V1Frame, SessionEr
     Ok(v1)
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S>(
+    stream: S,
     peer: SocketAddr,
     shared: &Shared,
-) -> Result<Outcome, SessionError> {
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+) -> Result<Outcome, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (rd, wr) = tokio::io::split(stream);
+    let mut rd: BoxRead = Box::new(rd);
+    let mut wr: BoxWrite = Box::new(wr);
 
     let request = decode_v1(
         &read_pre_auth(&mut rd, "ConnectionRequest").await?,
@@ -445,7 +469,7 @@ struct Session<'a> {
     pin: String,
     shared: &'a Shared,
     channel: SecureChannel,
-    wr: OwnedWriteHalf,
+    wr: BoxWrite,
     last_sent: Instant,
     got_key_encryption: bool,
     phase: Phase,
@@ -456,7 +480,7 @@ struct Session<'a> {
     remaining: usize,
 }
 
-async fn reader_task(mut rd: OwnedReadHalf, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
+async fn reader_task(mut rd: BoxRead, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
     loop {
         let result = read_frame(&mut rd, MAX_FRAME_LEN).await;
         let failed = result.is_err();
@@ -467,7 +491,7 @@ async fn reader_task(mut rd: OwnedReadHalf, tx: mpsc::Sender<io::Result<Vec<u8>>
 }
 
 impl Session<'_> {
-    async fn run(mut self, rd: OwnedReadHalf) -> Result<Outcome, SessionError> {
+    async fn run(mut self, rd: BoxRead) -> Result<Outcome, SessionError> {
         // Frames are read in their own task so that waiting for the user (or a
         // keep-alive tick) never cancels a half-read frame.
         let (tx, mut rx) = mpsc::channel(8);
@@ -493,12 +517,29 @@ impl Session<'_> {
         let mut consent: Option<ConsentFuture> = None;
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
         keep_alive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Measured from the last frame *received*. Our own keep-alives must
+        // not extend it, or a peer that goes silent but keeps the connection
+        // open would hold a connection slot forever.
+        let mut last_received = Instant::now();
 
         loop {
+            // `biased`: a decision the user already made is applied before the
+            // next queued frame is looked at, so the outcome does not depend on
+            // which branch tokio happens to poll first.
             let step = tokio::select! {
+                biased;
                 accepted = async { consent.as_mut().expect("guarded by is_some").await }, if consent.is_some() => {
                     consent = None;
                     self.on_decision(accepted).await?
+                }
+                message = rx.recv() => {
+                    let raw = match message {
+                        None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                        Some(result) => result?,
+                    };
+                    last_received = Instant::now();
+                    let plain = self.channel.open(&raw)?;
+                    self.on_frame(&plain).await?
                 }
                 _ = keep_alive.tick() => {
                     if self.last_sent.elapsed() >= KEEP_ALIVE_INTERVAL {
@@ -506,14 +547,8 @@ impl Session<'_> {
                     }
                     Step::Continue
                 }
-                message = timeout(IDLE_TIMEOUT, rx.recv()) => {
-                    let raw = match message {
-                        Err(_) => return Err(SessionError::Timeout("menunggu data")),
-                        Ok(None) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                        Ok(Some(result)) => result?,
-                    };
-                    let plain = self.channel.open(&raw)?;
-                    self.on_frame(&plain).await?
+                _ = tokio::time::sleep_until(last_received + IDLE_TIMEOUT) => {
+                    return Err(SessionError::Timeout("menunggu data"));
                 }
             };
             match step {

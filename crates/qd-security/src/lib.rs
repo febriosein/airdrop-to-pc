@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 /// Longest file name (in characters) we produce. Leaves room for the folder path.
 pub const MAX_NAME_CHARS: usize = 200;
 
-const RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+const RESERVED_SUPERSCRIPT_NAMES: [&str; 6] = ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"];
+
+const RESERVED_NAMES: [&str; 24] = [
+    "COM0", "LPT0", "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+    "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
@@ -105,11 +107,32 @@ pub fn sanitize_file_name(raw: &str) -> String {
     }
 
     let stem = name.split('.').next().unwrap_or_default().trim_end();
-    if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+    if is_reserved_name(stem) {
         name.insert(0, '_');
     }
 
-    truncate_preserving_extension(&name, MAX_NAME_CHARS)
+    // Cutting to length can expose a trailing space or dot again, which
+    // Windows would silently strip (the saved name would then differ from
+    // the one we checked).
+    let truncated = truncate_preserving_extension(&name, MAX_NAME_CHARS);
+    let trimmed = truncated.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Device names Windows reserves, with or without an extension.
+fn is_reserved_name(stem: &str) -> bool {
+    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
+        || RESERVED_SUPERSCRIPT_NAMES.iter().any(|r| {
+            let (prefix, digit) = r.split_at(3);
+            stem.len() == r.len()
+                && stem.is_char_boundary(3)
+                && stem[..3].eq_ignore_ascii_case(prefix)
+                && &stem[3..] == digit
+        })
 }
 
 fn split_extension(name: &str) -> (&str, Option<&str>) {

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Every day at 02:00 UTC (09:00 WIB): long fuzzing run.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Detik fuzzing per target"
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (fmt, clippy, test)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  linux:
+    name: Linux (protocol crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The Windows-only parts (WinRT BLE / Wi-Fi Direct, the CLI) are skipped;
+      # the protocol and parsing code must stay portable.
+      - name: Test
+        run: cargo test -p qd-security -p qd-quickshare -p qd-iosbridge -p qd-ble -p qd-fuzz
+
+  fuzz:
+    name: Fuzz (cargo-fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # 30 s per target on push/PR, longer on the daily schedule or on demand.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || github.event.inputs.fuzz_seconds || '30' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Run targets
+        run: |
+          for target in quickshare_decode quickshare_session file_name ble_classify; do
+            echo "::group::$target ($FUZZ_SECONDS s)"
+            cargo fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
