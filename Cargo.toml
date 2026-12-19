@@ -4,6 +4,8 @@ members = [
     "crates/qd-security",
     "crates/qd-quickshare",
     "crates/qd-iosbridge",
+    "crates/qd-ble",
+    "crates/qd-direct",
     "apps/qd-cli",
 ]
 

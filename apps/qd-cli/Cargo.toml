@@ -17,6 +17,12 @@ path = "src/main.rs"
 qd-quickshare = { path = "../../crates/qd-quickshare" }
 qd-iosbridge = { path = "../../crates/qd-iosbridge" }
 qrcode = { version = "0.14", default-features = false }
+qd-ble = { path = "../../crates/qd-ble" }
+qd-direct = { path = "../../crates/qd-direct" }
+rand = "0.8"
+socket2 = "0.5"
+simple-dns = "0.9"
+if-addrs = "0.13"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }

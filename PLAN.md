@@ -480,7 +480,9 @@ gantt
 
 Dijalankan hanya bila ADR S0.8 menyatakan layak.
 
-1. **Driver kustom RTL8852BE** (berdasarkan `rtw89` Linux):
+> **Hasil S0.8 (19 Des 2026): No-Go untuk driver kustom.** Butir 1 tidak dikerjakan; lihat [ADR 0003](docs/adr/0003-tidak-membuat-driver-wifi-kustom.md). Butir 2–4 tetap berlaku.
+
+1. ~~**Driver kustom RTL8852BE**~~ (berdasarkan `rtw89` Linux):
    - Target awal: driver Windows yang bisa mengirim/menerima frame 802.11 mentah di satu kanal.
    - Lalu implementasi AWDL (mengacu owly/OWL), sehingga `qd-airdrop` bisa dipakai untuk iPhone.
    - Risiko: berbulan-bulan, butuh tanda tangan driver Microsoft (atau *test-signing* yang mematikan Secure Boot), mengganti driver Wi-Fi utama, dan hanya berlaku untuk satu keluarga chip.

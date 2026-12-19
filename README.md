@@ -12,6 +12,8 @@ Rencana lengkap ada di [PLAN.md](PLAN.md).
 | `crates/qd-security` | Penanganan file masuk yang aman: sanitasi nama, file sementara, Mark-of-the-Web |
 | `crates/qd-quickshare` | Protokol Quick Share: UKEY2, kanal terenkripsi, mDNS, penerima, pengirim uji |
 | `crates/qd-iosbridge` | Jembatan HTTP untuk iPhone/iPad: Pintasan dan halaman Safari via QR |
+| `crates/qd-ble` | Bluetooth LE: klasifikasi iklan, scan, dan uji publish (WinRT) |
+| `crates/qd-direct` | Mode langsung: hotspot Wi-Fi Direct legacy dari PC (WinRT) |
 | `apps/qd-cli` | CLI `qd` untuk spike dan pengujian |
 | `docs/spikes` | Hasil dan panduan uji setiap spike Fase 0 |
 | `docs/adr` | Catatan keputusan arsitektur |
@@ -43,6 +45,16 @@ cargo run --release -p qd-cli -- bridge
 ```
 
 Pindai QR di terminal dengan Kamera iPhone, atau buat Pintasan "Kirim ke PC". Panduan lengkap: [docs/spikes/S0.2-S0.3-iphone.md](docs/spikes/S0.2-S0.3-iphone.md).
+
+## Alat spike lainnya
+
+| Perintah | Spike |
+|---|---|
+| `qd mdns-sniff --query` | [S0.5](docs/spikes/S0.5-mdns-sniff.md): apakah AirDrop iPhone memakai Wi-Fi biasa |
+| `qd ble-scan`, `qd ble-publish-test` | [S0.4](docs/spikes/S0.4-ble.md): Bluetooth LE di Windows |
+| `qd hotspot` | [S0.7](docs/spikes/S0.7-hotspot.md): hotspot Wi-Fi Direct dari PC |
+
+Urutan uji yang disarankan ada di [docs/spikes/README.md](docs/spikes/README.md).
 
 ## Merek dagang
 

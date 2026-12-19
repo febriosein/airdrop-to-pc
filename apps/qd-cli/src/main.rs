@@ -1,6 +1,8 @@
 //! `qd` — QuickDrop development CLI for the Fase 0 spikes.
 
 mod bridge;
+mod mdns_sniff;
+mod radio;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -38,6 +40,14 @@ enum Command {
     Send(SendArgs),
     /// Jembatan untuk iPhone/iPad: Pintasan (Shortcut) dan halaman web via QR
     Bridge(bridge::BridgeArgs),
+    /// [S0.5] Dengarkan mDNS di LAN: apakah AirDrop iPhone memakai Wi-Fi biasa?
+    MdnsSniff(mdns_sniff::SniffArgs),
+    /// [S0.4] Scan iklan Bluetooth LE (AirDrop, Quick Share, dll.)
+    BleScan(radio::BleScanArgs),
+    /// [S0.4] Uji apakah Windows mengizinkan publish service data Quick Share (FE2C)
+    BlePublishTest(radio::BlePublishArgs),
+    /// [S0.7] Hotspot Wi-Fi Direct dari PC untuk mode tanpa router
+    Hotspot(radio::HotspotArgs),
 }
 
 #[derive(clap::Args)]
@@ -116,6 +126,33 @@ async fn main() -> anyhow::Result<()> {
         Command::Receive(args) => receive(args).await,
         Command::Send(args) => send(args).await,
         Command::Bridge(args) => bridge::run(args, default_download_dir()).await,
+        Command::MdnsSniff(args) => {
+            tokio::task::spawn_blocking(move || mdns_sniff::run(args)).await?
+        }
+        Command::BleScan(args) => {
+            tokio::task::spawn_blocking(move || radio::ble_scan(args)).await?
+        }
+        Command::BlePublishTest(args) => {
+            tokio::task::spawn_blocking(move || radio::ble_publish_test(args)).await?
+        }
+        Command::Hotspot(args) => radio::hotspot(args).await,
+    }
+}
+
+/// Prints a QR code with Unicode half blocks (light modules drawn, so it reads
+/// correctly on the usual dark terminal background).
+pub(crate) fn print_qr(data: &str) {
+    use qrcode::QrCode;
+    use qrcode::render::unicode;
+    match QrCode::new(data.as_bytes()) {
+        Ok(code) => println!(
+            "{}",
+            code.render::<unicode::Dense1x2>()
+                .dark_color(unicode::Dense1x2::Light)
+                .light_color(unicode::Dense1x2::Dark)
+                .build()
+        ),
+        Err(e) => println!("(QR gagal dibuat: {e})"),
     }
 }
 

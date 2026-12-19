@@ -5,14 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::human_size;
 use anyhow::Context;
 use qd_iosbridge::{
     Bridge, BridgeConfig, BridgeEvent, BridgeHandler, ConsentFuture, DEFAULT_PORT, UploadRequest,
 };
-use qrcode::QrCode;
-use qrcode::render::unicode;
-
-use crate::human_size;
 
 #[derive(clap::Args)]
 pub struct BridgeArgs {
@@ -145,16 +142,7 @@ pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
             println!(
                 "Pindai QR ini dengan Kamera iPhone (Wi-Fi yang sama) untuk membuka halaman QuickDrop:"
             );
-            match QrCode::new(page.as_bytes()) {
-                Ok(code) => println!(
-                    "{}",
-                    code.render::<unicode::Dense1x2>()
-                        .dark_color(unicode::Dense1x2::Light)
-                        .light_color(unicode::Dense1x2::Dark)
-                        .build()
-                ),
-                Err(e) => println!("(QR gagal dibuat: {e})"),
-            }
+            crate::print_qr(&page);
             println!("Atau buka manual: {page}\n");
         }
         None => println!("Tidak ada alamat LAN IPv4. Sambungkan PC ke Wi-Fi.\n"),
