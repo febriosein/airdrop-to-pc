@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>QuickDrop</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>QuickDrop</h1>
+      <p id="device" class="muted">Menghubungkan…</p>
+    </header>
+
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section id="no-token" hidden>
+      <h2>Belum terhubung</h2>
+      <p>Pindai QR yang tampil di PC dengan aplikasi Kamera.</p>
+    </section>
+
+    <div id="app" hidden>
+      <section>
+        <h2>Kirim ke PC</h2>
+        <label class="button primary" for="files">Pilih foto atau file</label>
+        <input id="files" type="file" multiple class="visually-hidden">
+        <ul id="uploads" class="list"></ul>
+      </section>
+
+      <section>
+        <h2>Kirim teks atau tautan</h2>
+        <textarea id="text" rows="3" placeholder="Tempel teks atau URL"></textarea>
+        <button id="send-text" class="button" type="button">Kirim teks</button>
+        <p id="text-status" class="muted"></p>
+      </section>
+
+      <section>
+        <h2>Dari PC</h2>
+        <ul id="outbox" class="list"><li class="muted">Memuat…</li></ul>
+        <button id="refresh" class="button" type="button">Muat ulang</button>
+      </section>
+
+      <details>
+        <summary>Siapkan Pintasan (Shortcut)</summary>
+        <p class="muted">Masukkan dua nilai ini saat membuat Pintasan "Kirim ke PC". Ketuk kolom untuk memilih teks.</p>
+        <label for="shortcut-url">URL upload</label>
+        <input id="shortcut-url" type="text" readonly>
+        <label for="shortcut-auth">Nilai header Authorization</label>
+        <input id="shortcut-auth" type="text" readonly>
+        <button id="copy-auth" class="button" type="button">Salin nilai header</button>
+        <p id="copy-status" class="muted"></p>
+      </details>
+    </div>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

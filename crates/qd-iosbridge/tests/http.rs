@@ -1,0 +1,317 @@
+//! HTTP-level tests of the iPhone bridge, as a Shortcut or Safari would call it.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use qd_iosbridge::{
+    Bridge, BridgeConfig, BridgeEvent, BridgeHandler, ConsentFuture, UploadRequest,
+};
+use reqwest::StatusCode;
+use reqwest::multipart::{Form, Part};
+use serde_json::Value;
+
+const TOKEN: &str = "test-token-0123456789AB";
+
+struct Recorder {
+    accept: bool,
+    events: Mutex<Vec<BridgeEvent>>,
+}
+
+impl BridgeHandler for Recorder {
+    fn on_event(&self, event: BridgeEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn confirm_upload(&self, _request: UploadRequest) -> ConsentFuture {
+        let accept = self.accept;
+        Box::pin(async move { accept })
+    }
+}
+
+struct Harness {
+    base: String,
+    client: reqwest::Client,
+    recorder: Arc<Recorder>,
+}
+
+impl Harness {
+    async fn start(dir: &Path, configure: impl FnOnce(&mut BridgeConfig), accept: bool) -> Self {
+        let mut config = BridgeConfig::new("PC Uji", dir.join("masuk"), TOKEN);
+        config.bind_addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        config.hostname = None;
+        configure(&mut config);
+        let recorder = Arc::new(Recorder {
+            accept,
+            events: Mutex::new(Vec::new()),
+        });
+        let bridge = Bridge::bind(config, recorder.clone()).await.unwrap();
+        let base = format!("http://{}", bridge.local_addr().unwrap());
+        tokio::spawn(bridge.run());
+        Self {
+            base,
+            client: reqwest::Client::new(),
+            recorder,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn events(&self) -> Vec<BridgeEvent> {
+        self.recorder.events.lock().unwrap().clone()
+    }
+}
+
+fn saved_files(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn page_is_public_with_strict_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+
+    let res = h.client.get(h.url("/")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let csp = res.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    assert!(res.text().await.unwrap().contains("QuickDrop"));
+
+    let js = h.client.get(h.url("/app.js")).send().await.unwrap();
+    assert_eq!(js.status(), StatusCode::OK);
+    assert!(
+        js.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+}
+
+#[tokio::test]
+async fn api_requires_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+
+    let res = h.client.get(h.url("/api/v1/info")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let res = h
+        .client
+        .put(h.url("/api/v1/upload/a.txt"))
+        .bearer_auth("wrong-token-wrong-token")
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert!(saved_files(&dir.path().join("masuk")).is_empty());
+
+    let info: Value = h
+        .client
+        .get(h.url("/api/v1/info"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "PC Uji");
+}
+
+#[tokio::test]
+async fn raw_upload_is_saved_with_sanitized_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+    let content: Vec<u8> = (0..3_500_000u32).map(|i| (i % 253) as u8).collect();
+
+    // "..\evil.exe", percent-encoded as Safari would send it.
+    let res = h
+        .client
+        .put(h.url("/api/v1/upload/..%5Cevil.exe"))
+        .bearer_auth(TOKEN)
+        .body(content.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["saved"][0]["name"], "evil.exe");
+    assert_eq!(body["saved"][0]["bytes"], content.len());
+
+    let inbox = dir.path().join("masuk");
+    assert_eq!(saved_files(&inbox), vec!["evil.exe"]);
+    assert_eq!(std::fs::read(inbox.join("evil.exe")).unwrap(), content);
+    assert!(h.events().iter().any(|e| matches!(
+        e,
+        BridgeEvent::FileSaved {
+            dangerous: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn multipart_upload_like_a_shortcut() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+
+    let form = Form::new()
+        .part(
+            "file",
+            Part::bytes(b"heic bytes".to_vec()).file_name("IMG_0001.HEIC"),
+        )
+        .part(
+            "file",
+            Part::bytes(vec![7u8; 2_000_000]).file_name("IMG_0002.MOV"),
+        )
+        .text("text", "https://example.com/dari-iphone");
+    let res = h
+        .client
+        .post(h.url("/api/v1/upload"))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "{}",
+        res.text().await.unwrap()
+    );
+
+    let inbox = dir.path().join("masuk");
+    assert_eq!(saved_files(&inbox), vec!["IMG_0001.HEIC", "IMG_0002.MOV"]);
+    assert_eq!(
+        std::fs::read(inbox.join("IMG_0001.HEIC")).unwrap(),
+        b"heic bytes"
+    );
+    assert_eq!(
+        std::fs::read(inbox.join("IMG_0002.MOV")).unwrap().len(),
+        2_000_000
+    );
+    assert!(h.events().iter().any(|e| matches!(
+        e,
+        BridgeEvent::TextReceived { text, .. } if text == "https://example.com/dari-iphone"
+    )));
+}
+
+#[tokio::test]
+async fn text_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+    let res = h
+        .client
+        .post(h.url("/api/v1/text"))
+        .bearer_auth(TOKEN)
+        .body("halo dari iPhone")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(h.events().iter().any(|e| matches!(
+        e,
+        BridgeEvent::TextReceived { text, .. } if text == "halo dari iPhone"
+    )));
+}
+
+#[tokio::test]
+async fn outbox_lists_and_downloads_by_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("Laporan Akhir.pdf");
+    std::fs::write(&shared, b"%PDF-1.7 isi").unwrap();
+    let h = Harness::start(dir.path(), |c| c.outbox = vec![shared.clone()], true).await;
+
+    let list: Value = h
+        .client
+        .get(h.url("/api/v1/outbox"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = &list["files"][0];
+    assert_eq!(entry["name"], "Laporan Akhir.pdf");
+    let url = entry["url"].as_str().unwrap();
+    assert!(url.starts_with(&h.base));
+    assert!(url.ends_with("/Laporan%20Akhir.pdf"));
+
+    // The key in the URL is the credential; no Authorization header needed.
+    let res = h.client.get(url).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "application/pdf");
+    assert!(
+        res.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("filename*=UTF-8''Laporan%20Akhir.pdf")
+    );
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"%PDF-1.7 isi");
+
+    let res = h
+        .client
+        .get(h.url("/d/tebakan-kunci/Laporan%20Akhir.pdf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn repeated_bad_tokens_lock_out_the_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+    for _ in 0..10 {
+        let res = h
+            .client
+            .get(h.url("/api/v1/info"))
+            .bearer_auth("tebak-tebak-tebak-tebak")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    // Even the right token is refused during the lockout.
+    let res = h
+        .client
+        .get(h.url("/api/v1/info"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn confirm_mode_decline_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |c| c.confirm_uploads = true, false).await;
+    let res = h
+        .client
+        .put(h.url("/api/v1/upload/rahasia.txt"))
+        .bearer_auth(TOKEN)
+        .body("isi")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(saved_files(&dir.path().join("masuk")).is_empty());
+}

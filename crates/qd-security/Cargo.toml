@@ -1,0 +1,16 @@
+[package]
+name = "qd-security"
+description = "Penanganan file masuk yang aman: sanitasi nama, file sementara, Mark-of-the-Web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

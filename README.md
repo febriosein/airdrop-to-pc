@@ -1,0 +1,49 @@
+# QuickDrop
+
+Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
+Rencana lengkap ada di [PLAN.md](PLAN.md).
+
+> Status: **Fase 0 (spike kelayakan).** Kode di repo ini adalah prototipe, belum produk.
+
+## Struktur
+
+| Folder | Isi |
+|---|---|
+| `crates/qd-security` | Penanganan file masuk yang aman: sanitasi nama, file sementara, Mark-of-the-Web |
+| `crates/qd-quickshare` | Protokol Quick Share: UKEY2, kanal terenkripsi, mDNS, penerima, pengirim uji |
+| `crates/qd-iosbridge` | Jembatan HTTP untuk iPhone/iPad: Pintasan dan halaman Safari via QR |
+| `apps/qd-cli` | CLI `qd` untuk spike dan pengujian |
+| `docs/spikes` | Hasil dan panduan uji setiap spike Fase 0 |
+| `docs/adr` | Catatan keputusan arsitektur |
+
+## Build & test
+
+Butuh Rust stable (MSVC). Tidak butuh `protoc`.
+
+```powershell
+cargo test --workspace
+```
+
+```powershell
+cargo clippy --workspace --all-targets
+```
+
+## Menerima file dari Android
+
+```powershell
+cargo run --release -p qd-cli -- receive
+```
+
+Panduan lengkap dan pemecahan masalah: [docs/spikes/S0.1-quickshare-lan.md](docs/spikes/S0.1-quickshare-lan.md).
+
+## Berbagi dengan iPhone/iPad
+
+```powershell
+cargo run --release -p qd-cli -- bridge
+```
+
+Pindai QR di terminal dengan Kamera iPhone, atau buat Pintasan "Kirim ke PC". Panduan lengkap: [docs/spikes/S0.2-S0.3-iphone.md](docs/spikes/S0.2-S0.3-iphone.md).
+
+## Merek dagang
+
+Quick Share adalah merek Google LLC/Samsung. AirDrop, iPhone, iPad, dan Mac adalah merek Apple Inc. Proyek ini tidak berafiliasi dengan mereka.

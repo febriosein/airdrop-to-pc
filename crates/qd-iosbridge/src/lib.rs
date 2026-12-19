@@ -1,0 +1,882 @@
+//! HTTP bridge for iPhone/iPad, using only what iOS ships with:
+//! - **Shortcuts** in the share sheet upload with `POST /api/v1/upload`
+//!   (multipart) or `PUT /api/v1/upload/{name}` (raw body);
+//! - **Safari** opens the page from a QR code to upload, send text and
+//!   download files the PC shares.
+//!
+//! Every API call needs the pairing token (`Authorization: Bearer <token>`).
+//! The token reaches the phone in the QR code's URL fragment, which browsers
+//! never send to the server. Downloads use per-file random keys that are only
+//! revealed to authenticated callers.
+//!
+//! Status: Fase 0 spikes S0.2 / S0.3. Plain HTTP on the LAN; see PLAN.md §5.
+
+pub mod mdns;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as UrlPath, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router, middleware};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::StreamExt;
+use qd_security::{FinishedFile, IncomingFile, SinkError, is_potentially_dangerous};
+use rand::RngCore;
+use serde::Serialize;
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio_util::io::ReaderStream;
+use tracing::warn;
+
+pub use mdns::hostname_for;
+
+/// Fixed default port, so a Shortcut configured once keeps working.
+pub const DEFAULT_PORT: u16 = 53880;
+/// Largest single upload.
+pub const MAX_UPLOAD: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_TEXT: usize = 1024 * 1024;
+/// Bytes buffered before each disk write.
+const WRITE_BATCH: usize = 1024 * 1024;
+/// Failed logins from one IP before it is locked out.
+const AUTH_FAILURE_LIMIT: u32 = 10;
+const AUTH_LOCKOUT: Duration = Duration::from_secs(5 * 60);
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_JS: &str = include_str!("../web/app.js");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                   img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+/// A new random pairing token (128 bits, base64url).
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// IPv4 addresses on the LAN that a phone could reach (no loopback or
+/// link-local), most likely ones first.
+pub fn lan_ipv4_addrs() -> Vec<Ipv4Addr> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut addrs: Vec<(bool, Ipv4Addr)> = interfaces
+        .iter()
+        .filter_map(|iface| match iface.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => {
+                let virtual_adapter = ["vEthernet", "VirtualBox", "VMware", "WSL", "Hyper-V"]
+                    .iter()
+                    .any(|v| iface.name.contains(v));
+                Some((virtual_adapter, ip))
+            }
+            _ => None,
+        })
+        .collect();
+    addrs.sort_by_key(|(is_virtual, ip)| (*is_virtual, !ip.is_private()));
+    addrs.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Bridge settings.
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub device_name: String,
+    pub download_dir: PathBuf,
+    /// Pairing token every request must carry.
+    pub token: String,
+    pub bind_addr: SocketAddr,
+    /// mDNS host name without `.local` (see [`hostname_for`]); `None` disables mDNS.
+    pub hostname: Option<String>,
+    /// Ask the user before each upload. Off by default: holding the token
+    /// means the phone was paired by scanning the QR code on this PC.
+    pub confirm_uploads: bool,
+    /// Files the phone may download.
+    pub outbox: Vec<PathBuf>,
+}
+
+impl BridgeConfig {
+    pub fn new(
+        device_name: impl Into<String>,
+        download_dir: impl Into<PathBuf>,
+        token: impl Into<String>,
+    ) -> Self {
+        let device_name = device_name.into();
+        Self {
+            hostname: Some(hostname_for(&device_name)),
+            device_name,
+            download_dir: download_dir.into(),
+            token: token.into(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
+            confirm_uploads: false,
+            outbox: Vec::new(),
+        }
+    }
+}
+
+/// What happened, for the UI.
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    UploadStarted {
+        peer: SocketAddr,
+        name: String,
+        size: Option<u64>,
+    },
+    FileSaved {
+        peer: SocketAddr,
+        path: PathBuf,
+        bytes: u64,
+        seconds: f64,
+        dangerous: bool,
+        motw_error: Option<String>,
+    },
+    UploadFailed {
+        peer: SocketAddr,
+        name: String,
+        error: String,
+    },
+    UploadDeclined {
+        peer: SocketAddr,
+    },
+    TextReceived {
+        peer: SocketAddr,
+        text: String,
+    },
+    DownloadStarted {
+        peer: SocketAddr,
+        name: String,
+        size: u64,
+    },
+    AuthFailed {
+        peer: SocketAddr,
+    },
+}
+
+/// Shown to the user when `confirm_uploads` is on.
+#[derive(Debug, Clone)]
+pub struct UploadRequest {
+    pub peer: SocketAddr,
+    /// File name when known (raw uploads), otherwise a description.
+    pub description: String,
+    /// From Content-Length; for multipart this includes form overhead.
+    pub size: Option<u64>,
+}
+
+pub type ConsentFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+pub trait BridgeHandler: Send + Sync + 'static {
+    fn on_event(&self, event: BridgeEvent);
+    /// Only called when `confirm_uploads` is on.
+    fn confirm_upload(&self, request: UploadRequest) -> ConsentFuture;
+}
+
+struct OutboxItem {
+    name: String,
+    path: PathBuf,
+    size: u64,
+}
+
+struct AppState {
+    config: BridgeConfig,
+    handler: Arc<dyn BridgeHandler>,
+    /// Download key → file.
+    outbox: HashMap<String, OutboxItem>,
+    auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    port: u16,
+}
+
+type Shared = Arc<AppState>;
+
+/// A bound bridge, ready to [`Bridge::run`].
+pub struct Bridge {
+    listener: TcpListener,
+    state: Shared,
+    advertisement: Option<mdns::Advertisement>,
+}
+
+impl Bridge {
+    pub async fn bind(config: BridgeConfig, handler: Arc<dyn BridgeHandler>) -> io::Result<Self> {
+        let mut outbox = HashMap::new();
+        for path in &config.outbox {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} bukan file", path.display()),
+                ));
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into());
+            outbox.insert(
+                generate_token(),
+                OutboxItem {
+                    name,
+                    path: path.clone(),
+                    size: meta.len(),
+                },
+            );
+        }
+
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        let port = listener.local_addr()?.port();
+        let advertisement = match &config.hostname {
+            Some(hostname) => Some(
+                mdns::Advertisement::start(hostname, &config.device_name, port)
+                    .map_err(io::Error::other)?,
+            ),
+            None => None,
+        };
+        let state = Arc::new(AppState {
+            config,
+            handler,
+            outbox,
+            auth_failures: Mutex::new(HashMap::new()),
+            port,
+        });
+        Ok(Self {
+            listener,
+            state,
+            advertisement,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// `http://<hostname>.local:<port>`, the address to put in Shortcuts.
+    pub fn shortcut_base_url(&self) -> Option<String> {
+        shortcut_base_url(&self.state)
+    }
+
+    /// Serves until the listener fails.
+    pub async fn run(self) -> io::Result<()> {
+        let _advertisement = self.advertisement;
+        axum::serve(
+            self.listener,
+            router(self.state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    }
+}
+
+fn shortcut_base_url(state: &AppState) -> Option<String> {
+    state
+        .config
+        .hostname
+        .as_ref()
+        .map(|h| format!("http://{h}.local:{}", state.port))
+}
+
+fn router(state: Shared) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/api/v1/info", get(info))
+        .route(
+            "/api/v1/upload",
+            post(upload_multipart).layer(DefaultBodyLimit::max(MAX_UPLOAD as usize)),
+        )
+        .route("/api/v1/upload/{name}", put(upload_raw))
+        .route(
+            "/api/v1/text",
+            post(receive_text).layer(DefaultBodyLimit::max(MAX_TEXT)),
+        )
+        .route("/api/v1/outbox", get(list_outbox))
+        .route("/d/{key}/{name}", get(download))
+        .layer(middleware::map_response(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+// ---- errors -------------------------------------------------------------
+
+#[derive(Debug)]
+enum ApiError {
+    Unauthorized,
+    TooManyAttempts,
+    Declined,
+    TooLarge,
+    BadRequest(String),
+    NotFound,
+    Internal(String),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "token tidak valid".to_string()),
+            Self::TooManyAttempts => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "terlalu banyak percobaan gagal, coba lagi nanti".to_string(),
+            ),
+            Self::Declined => (StatusCode::FORBIDDEN, "ditolak di PC".to_string()),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file terlalu besar".to_string(),
+            ),
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            Self::NotFound => (StatusCode::NOT_FOUND, "tidak ditemukan".to_string()),
+            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+        };
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
+    }
+}
+
+impl From<SinkError> for ApiError {
+    fn from(e: SinkError) -> Self {
+        match e {
+            SinkError::TooLarge { .. } => Self::TooLarge,
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
+fn join_error(e: tokio::task::JoinError) -> ApiError {
+    ApiError::Internal(format!("tugas penulisan gagal: {e}"))
+}
+
+// ---- auth ---------------------------------------------------------------
+
+fn authorize(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> Result<(), ApiError> {
+    let ip = peer.ip();
+    {
+        let mut failures = state.auth_failures.lock().expect("auth lock");
+        if let Some((count, since)) = failures.get(&ip).copied() {
+            if since.elapsed() >= AUTH_LOCKOUT {
+                failures.remove(&ip);
+            } else if count >= AUTH_FAILURE_LIMIT {
+                return Err(ApiError::TooManyAttempts);
+            }
+        }
+    }
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    if bool::from(provided.as_bytes().ct_eq(state.config.token.as_bytes())) {
+        return Ok(());
+    }
+    {
+        let mut failures = state.auth_failures.lock().expect("auth lock");
+        let entry = failures.entry(ip).or_insert((0, Instant::now()));
+        entry.0 += 1;
+        if entry.0 == AUTH_FAILURE_LIMIT {
+            warn!(%ip, "terlalu banyak token salah, IP dikunci 5 menit");
+        }
+    }
+    state.handler.on_event(BridgeEvent::AuthFailed { peer });
+    Err(ApiError::Unauthorized)
+}
+
+async fn confirm(state: &AppState, request: UploadRequest) -> Result<(), ApiError> {
+    if !state.config.confirm_uploads {
+        return Ok(());
+    }
+    let peer = request.peer;
+    let ask = state.handler.confirm_upload(request);
+    let accepted = tokio::time::timeout(Duration::from_secs(60), ask)
+        .await
+        .unwrap_or(false);
+    if accepted {
+        Ok(())
+    } else {
+        state.handler.on_event(BridgeEvent::UploadDeclined { peer });
+        Err(ApiError::Declined)
+    }
+}
+
+// ---- static page --------------------------------------------------------
+
+async fn index() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+        ],
+        INDEX_HTML,
+    )
+        .into_response()
+}
+
+async fn app_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        APP_JS,
+    )
+        .into_response()
+}
+
+async fn style_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct InfoResponse {
+    name: String,
+    shortcut_url: Option<String>,
+    ip_urls: Vec<String>,
+    confirm_uploads: bool,
+}
+
+async fn info(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<InfoResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    Ok(Json(InfoResponse {
+        name: state.config.device_name.clone(),
+        shortcut_url: shortcut_base_url(&state),
+        ip_urls: lan_ipv4_addrs()
+            .into_iter()
+            .map(|ip| format!("http://{ip}:{}", state.port))
+            .collect(),
+        confirm_uploads: state.config.confirm_uploads,
+    }))
+}
+
+// ---- uploads ------------------------------------------------------------
+
+/// Streams an upload to disk through [`IncomingFile`], writing on the
+/// blocking pool in 1 MB batches.
+struct Saver {
+    file: Option<IncomingFile>,
+    buffer: Vec<u8>,
+}
+
+impl Saver {
+    async fn create(dir: PathBuf, name: String, size: Option<u64>) -> Result<Self, ApiError> {
+        let file = tokio::task::spawn_blocking(move || match size {
+            Some(size) => IncomingFile::create(&dir, &name, size),
+            None => IncomingFile::create_with_limit(&dir, &name, MAX_UPLOAD),
+        })
+        .await
+        .map_err(join_error)?
+        .map_err(|e| ApiError::Internal(format!("gagal membuat file: {e}")))?;
+        Ok(Self {
+            file: Some(file),
+            buffer: Vec::with_capacity(WRITE_BATCH),
+        })
+    }
+
+    async fn push(&mut self, data: &[u8]) -> Result<(), ApiError> {
+        self.buffer.extend_from_slice(data);
+        if self.buffer.len() >= WRITE_BATCH {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), ApiError> {
+        let mut file = self.file.take().expect("file present until finish");
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let (file, buffer, result) = tokio::task::spawn_blocking(move || {
+            let offset = file.written();
+            let result = file.write_chunk(offset, &buffer);
+            buffer.clear();
+            (file, buffer, result)
+        })
+        .await
+        .map_err(join_error)?;
+        result?;
+        self.file = Some(file);
+        self.buffer = buffer;
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<(FinishedFile, u64), ApiError> {
+        if !self.buffer.is_empty() {
+            self.flush().await?;
+        }
+        let file = self.file.take().expect("file present until finish");
+        let bytes = file.written();
+        let finished = tokio::task::spawn_blocking(move || file.finish())
+            .await
+            .map_err(join_error)??;
+        Ok((finished, bytes))
+    }
+}
+
+#[derive(Serialize)]
+struct SavedFile {
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct UploadResponse {
+    saved: Vec<SavedFile>,
+    texts: usize,
+}
+
+fn report_saved(
+    state: &AppState,
+    peer: SocketAddr,
+    finished: FinishedFile,
+    bytes: u64,
+    started: Instant,
+) -> SavedFile {
+    let name = finished
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    state.handler.on_event(BridgeEvent::FileSaved {
+        peer,
+        dangerous: is_potentially_dangerous(&name),
+        path: finished.path,
+        bytes,
+        seconds: started.elapsed().as_secs_f64(),
+        motw_error: finished.motw_error.map(|e| e.to_string()),
+    });
+    SavedFile { name, bytes }
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
+/// `PUT /api/v1/upload/{name}` with the file as the raw body (Safari page,
+/// or a Shortcut with "Request Body: File").
+async fn upload_raw(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<UploadResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    let size = content_length(&headers);
+    if size.is_some_and(|s| s > MAX_UPLOAD) {
+        return Err(ApiError::TooLarge);
+    }
+    confirm(
+        &state,
+        UploadRequest {
+            peer,
+            description: name.clone(),
+            size,
+        },
+    )
+    .await?;
+
+    state.handler.on_event(BridgeEvent::UploadStarted {
+        peer,
+        name: name.clone(),
+        size,
+    });
+    let started = Instant::now();
+    let result: Result<(FinishedFile, u64), ApiError> = async {
+        let mut saver =
+            Saver::create(state.config.download_dir.clone(), name.clone(), size).await?;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ApiError::BadRequest(format!("upload terputus: {e}")))?;
+            saver.push(&chunk).await?;
+        }
+        saver.finish().await
+    }
+    .await;
+
+    match result {
+        Ok((finished, bytes)) => Ok(Json(UploadResponse {
+            saved: vec![report_saved(&state, peer, finished, bytes, started)],
+            texts: 0,
+        })),
+        Err(e) => {
+            state.handler.on_event(BridgeEvent::UploadFailed {
+                peer,
+                name,
+                error: format!("{e:?}"),
+            });
+            Err(e)
+        }
+    }
+}
+
+/// `POST /api/v1/upload` as multipart/form-data (a Shortcut with
+/// "Request Body: Form"). Parts with a file name are saved; parts named
+/// `text` are treated as shared text.
+async fn upload_multipart(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<UploadResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    confirm(
+        &state,
+        UploadRequest {
+            peer,
+            description: "kiriman dari Pintasan".to_string(),
+            size: content_length(&headers),
+        },
+    )
+    .await?;
+
+    let mut response = UploadResponse {
+        saved: Vec::new(),
+        texts: 0,
+    };
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("multipart rusak: {e}")))?
+    {
+        if let Some(file_name) = field.file_name().map(str::to_string) {
+            state.handler.on_event(BridgeEvent::UploadStarted {
+                peer,
+                name: file_name.clone(),
+                size: None,
+            });
+            let started = Instant::now();
+            let result: Result<(FinishedFile, u64), ApiError> = async {
+                let mut saver =
+                    Saver::create(state.config.download_dir.clone(), file_name.clone(), None)
+                        .await?;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("upload terputus: {e}")))?
+                {
+                    saver.push(&chunk).await?;
+                }
+                saver.finish().await
+            }
+            .await;
+            match result {
+                Ok((finished, bytes)) => response
+                    .saved
+                    .push(report_saved(&state, peer, finished, bytes, started)),
+                Err(e) => {
+                    state.handler.on_event(BridgeEvent::UploadFailed {
+                        peer,
+                        name: file_name,
+                        error: format!("{e:?}"),
+                    });
+                    return Err(e);
+                }
+            }
+        } else if field.name() == Some("text") {
+            let text = field
+                .text()
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("teks rusak: {e}")))?;
+            if text.len() > MAX_TEXT {
+                return Err(ApiError::TooLarge);
+            }
+            state
+                .handler
+                .on_event(BridgeEvent::TextReceived { peer, text });
+            response.texts += 1;
+        }
+    }
+    if response.saved.is_empty() && response.texts == 0 {
+        return Err(ApiError::BadRequest("tidak ada file atau teks".into()));
+    }
+    Ok(Json(response))
+}
+
+/// `POST /api/v1/text` with a text/plain body (shared text or URL).
+async fn receive_text(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    text: String,
+) -> Result<Json<UploadResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    if text.trim().is_empty() {
+        return Err(ApiError::BadRequest("teks kosong".into()));
+    }
+    state
+        .handler
+        .on_event(BridgeEvent::TextReceived { peer, text });
+    Ok(Json(UploadResponse {
+        saved: Vec::new(),
+        texts: 1,
+    }))
+}
+
+// ---- downloads ----------------------------------------------------------
+
+#[derive(Serialize)]
+struct OutboxEntry {
+    name: String,
+    size: u64,
+    /// Absolute URL, usable directly by Shortcuts and Safari.
+    url: String,
+}
+
+#[derive(Serialize)]
+struct OutboxResponse {
+    files: Vec<OutboxEntry>,
+}
+
+async fn list_outbox(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<OutboxResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    // Build links with the host the phone used to reach us.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .filter(|h| {
+            h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
+    let mut files: Vec<OutboxEntry> = state
+        .outbox
+        .iter()
+        .map(|(key, item)| OutboxEntry {
+            name: item.name.clone(),
+            size: item.size,
+            url: format!("http://{host}/d/{key}/{}", percent_encode(&item.name)),
+        })
+        .collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(OutboxResponse { files }))
+}
+
+async fn download(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    UrlPath((key, _name)): UrlPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let item = state.outbox.get(&key).ok_or(ApiError::NotFound)?;
+    let file = tokio::fs::File::open(&item.path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    state.handler.on_event(BridgeEvent::DownloadStarted {
+        peer,
+        name: item.name.clone(),
+        size: item.size,
+    });
+    let disposition = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback(&item.name),
+        percent_encode(&item.name)
+    );
+    let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(mime_for(&item.name)),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(item.size));
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn ascii_fallback(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn mime_for(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "heic" => "image/heic",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain; charset=utf-8",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encoding_and_fallback() {
+        assert_eq!(percent_encode("Foto 1.jpg"), "Foto%201.jpg");
+        assert_eq!(percent_encode("é"), "%C3%A9");
+        assert_eq!(ascii_fallback("Résumé \"x\".pdf"), "R_sum_ _x_.pdf");
+    }
+
+    #[test]
+    fn tokens_are_random_and_url_safe() {
+        let a = generate_token();
+        let b = generate_token();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 22);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+    }
+}

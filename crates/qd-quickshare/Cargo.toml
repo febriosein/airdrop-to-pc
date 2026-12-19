@@ -1,0 +1,34 @@
+[package]
+name = "qd-quickshare"
+description = "Implementasi protokol Quick Share (Nearby Share) untuk QuickDrop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qd-security = { path = "../qd-security" }
+prost = "0.13"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+p256 = { version = "0.13", features = ["ecdh"] }
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+subtle = "2"
+rand = "0.8"
+base64 = "0.22"
+tracing = "0.1"
+mdns-sd = "0.13"
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"

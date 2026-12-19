@@ -1,0 +1,244 @@
+//! `qd bridge`: HTTP bridge for iPhone/iPad (spikes S0.2 and S0.3).
+
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use qd_iosbridge::{
+    Bridge, BridgeConfig, BridgeEvent, BridgeHandler, ConsentFuture, DEFAULT_PORT, UploadRequest,
+};
+use qrcode::QrCode;
+use qrcode::render::unicode;
+
+use crate::human_size;
+
+#[derive(clap::Args)]
+pub struct BridgeArgs {
+    /// Nama PC yang tampil di iPhone (default: nama komputer)
+    #[arg(long)]
+    name: Option<String>,
+    /// Folder penyimpanan (default: Downloads\QuickDrop)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Port TCP. Tetap sama agar Pintasan tidak perlu diubah.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+    /// Alamat IPv4 untuk QR (default: alamat LAN pertama)
+    #[arg(long)]
+    ip: Option<Ipv4Addr>,
+    /// Hanya dengarkan di alamat ini, mis. 127.0.0.1 untuk uji lokal
+    #[arg(long)]
+    bind: Option<IpAddr>,
+    /// File di PC yang boleh diunduh iPhone (boleh berulang)
+    #[arg(long)]
+    share: Vec<PathBuf>,
+    /// Tanya dulu sebelum menerima setiap upload
+    #[arg(long)]
+    confirm: bool,
+    /// Buat token baru. iPhone yang sudah dipasangkan harus memindai ulang QR.
+    #[arg(long)]
+    new_token: bool,
+    /// Pakai token ini tanpa menyimpannya (untuk pengujian)
+    #[arg(long)]
+    token: Option<String>,
+    /// Jangan umumkan nama .local lewat mDNS
+    #[arg(long)]
+    no_mdns: bool,
+}
+
+fn token_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("QuickDrop").join("bridge-token"))
+        .unwrap_or_else(|| PathBuf::from(".quickdrop-bridge-token"))
+}
+
+fn is_valid_token(token: &str) -> bool {
+    token.len() >= 22
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Loads the saved pairing token, or creates and saves a new one.
+fn load_or_create_token(rotate: bool) -> anyhow::Result<String> {
+    let path = token_path();
+    if !rotate {
+        if let Ok(saved) = std::fs::read_to_string(&path) {
+            let saved = saved.trim().to_string();
+            if is_valid_token(&saved) {
+                return Ok(saved);
+            }
+        }
+    }
+    let token = qd_iosbridge::generate_token();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("gagal membuat {}", dir.display()))?;
+    }
+    std::fs::write(&path, &token).with_context(|| format!("gagal menyimpan {}", path.display()))?;
+    Ok(token)
+}
+
+pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
+    let name = args
+        .name
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "PC QuickDrop".to_string());
+    let out = args.out.unwrap_or(default_out);
+    let token = match args.token {
+        Some(token) if is_valid_token(&token) => token,
+        Some(_) => anyhow::bail!("--token minimal 22 karakter [A-Za-z0-9_-]"),
+        None => load_or_create_token(args.new_token)?,
+    };
+
+    let mut config = BridgeConfig::new(name.clone(), out.clone(), token.clone());
+    config.bind_addr = SocketAddr::new(
+        args.bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        args.port,
+    );
+    if args.no_mdns {
+        config.hostname = None;
+    }
+    config.confirm_uploads = args.confirm;
+    config.outbox = args.share;
+
+    let handler = Arc::new(CliBridgeHandler {
+        prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let bridge = Bridge::bind(config, handler)
+        .await
+        .context("gagal membuka port atau memulai mDNS (port sudah dipakai?)")?;
+    let port = bridge.local_addr()?.port();
+
+    let lan_ips = qd_iosbridge::lan_ipv4_addrs();
+    let qr_ip = args.ip.or(match args.bind {
+        Some(IpAddr::V4(ip)) if !ip.is_unspecified() => Some(ip),
+        _ => lan_ips.first().copied(),
+    });
+
+    println!("Jembatan iPhone QuickDrop siap (\"{name}\")");
+    println!("  Folder        : {}", out.display());
+    if let Some(base) = bridge.shortcut_base_url() {
+        println!("  URL Pintasan  : {base}/api/v1/upload");
+    }
+    match args.bind {
+        // Bound to one address: only that one is reachable.
+        Some(ip) if !ip.is_unspecified() => println!("  Alamat        : http://{ip}:{port}"),
+        _ => {
+            for ip in &lan_ips {
+                println!("  Alamat IP     : http://{ip}:{port}");
+            }
+        }
+    }
+    println!("  Authorization : Bearer {token}");
+    if args.confirm {
+        println!("  Mode          : tanya sebelum setiap upload");
+    } else {
+        println!("  Mode          : iPhone yang memegang token langsung diterima");
+    }
+    println!();
+
+    match qr_ip {
+        Some(ip) => {
+            let page = format!("http://{ip}:{port}/#t={token}");
+            println!(
+                "Pindai QR ini dengan Kamera iPhone (Wi-Fi yang sama) untuk membuka halaman QuickDrop:"
+            );
+            match QrCode::new(page.as_bytes()) {
+                Ok(code) => println!(
+                    "{}",
+                    code.render::<unicode::Dense1x2>()
+                        .dark_color(unicode::Dense1x2::Light)
+                        .light_color(unicode::Dense1x2::Dark)
+                        .build()
+                ),
+                Err(e) => println!("(QR gagal dibuat: {e})"),
+            }
+            println!("Atau buka manual: {page}\n");
+        }
+        None => println!("Tidak ada alamat LAN IPv4. Sambungkan PC ke Wi-Fi.\n"),
+    }
+    println!("Tekan Ctrl+C untuk berhenti.\n");
+
+    tokio::select! {
+        result = bridge.run() => result.context("server berhenti")?,
+        _ = tokio::signal::ctrl_c() => println!("\nBerhenti."),
+    }
+    Ok(())
+}
+
+struct CliBridgeHandler {
+    prompt_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BridgeHandler for CliBridgeHandler {
+    fn on_event(&self, event: BridgeEvent) {
+        match event {
+            BridgeEvent::UploadStarted { peer, name, size } => {
+                let size = size.map(human_size).unwrap_or_else(|| "ukuran ?".into());
+                println!("[{peer}] menerima {name} ({size}) ...");
+            }
+            BridgeEvent::FileSaved {
+                peer,
+                path,
+                bytes,
+                seconds,
+                dangerous,
+                motw_error,
+            } => {
+                let rate = if seconds > 0.0 {
+                    format!("{}/s", human_size((bytes as f64 / seconds) as u64))
+                } else {
+                    "-".into()
+                };
+                println!(
+                    "[{peer}] tersimpan: {} ({}, {seconds:.1} dtk, {rate})",
+                    path.display(),
+                    human_size(bytes)
+                );
+                if dangerous {
+                    println!("[{peer}]   PERHATIAN: tipe file ini bisa menjalankan program.");
+                }
+                if let Some(e) = motw_error {
+                    println!("[{peer}]   (Mark-of-the-Web gagal ditulis: {e})");
+                }
+            }
+            BridgeEvent::UploadFailed { peer, name, error } => {
+                println!("[{peer}] upload {name} gagal: {error}")
+            }
+            BridgeEvent::UploadDeclined { peer } => println!("[{peer}] upload ditolak"),
+            BridgeEvent::TextReceived { peer, text } => {
+                println!("[{peer}] teks diterima:\n{text}\n")
+            }
+            BridgeEvent::DownloadStarted { peer, name, size } => {
+                println!("[{peer}] mengunduh {name} ({})", human_size(size))
+            }
+            BridgeEvent::AuthFailed { peer } => {
+                println!("[{peer}] PERINGATAN: permintaan dengan token salah ditolak")
+            }
+        }
+    }
+
+    fn confirm_upload(&self, request: UploadRequest) -> ConsentFuture {
+        let lock = self.prompt_lock.clone();
+        Box::pin(async move {
+            let _guard = lock.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let size = request.size.map(human_size).unwrap_or_else(|| "?".into());
+                print!(
+                    "\n[{}] ingin mengirim {} ({size}). Terima? [y/N]: ",
+                    request.peer, request.description
+                );
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).is_err() {
+                    return false;
+                }
+                matches!(line.trim().to_lowercase().as_str(), "y" | "ya" | "yes")
+            })
+            .await
+            .unwrap_or(false)
+        })
+    }
+}

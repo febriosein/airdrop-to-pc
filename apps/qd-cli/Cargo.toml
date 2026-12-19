@@ -1,0 +1,23 @@
+[package]
+name = "qd-cli"
+description = "CLI pengembangan QuickDrop (spike Fase 0)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "qd"
+path = "src/main.rs"
+
+[dependencies]
+qd-quickshare = { path = "../../crates/qd-quickshare" }
+qd-iosbridge = { path = "../../crates/qd-iosbridge" }
+qrcode = { version = "0.14", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,119 @@
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #16181d;
+  --muted: #6b7280;
+  --accent: #2563eb;
+  --ok: #15803d;
+  --bad: #b91c1c;
+  --border: #e5e7eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115;
+    --card: #191c22;
+    --text: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: #60a5fa;
+    --ok: #4ade80;
+    --bad: #f87171;
+    --border: #2a2e36;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+main { max-width: 560px; margin: 0 auto; padding: 16px; }
+
+header h1 { margin: 8px 0 0; font-size: 1.6rem; }
+
+h2 { font-size: 1.05rem; margin: 0 0 12px; }
+
+section, details {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  margin: 14px 0;
+}
+
+summary { font-weight: 600; cursor: pointer; }
+
+.muted { color: var(--muted); font-size: 0.9rem; }
+
+.error { color: var(--bad); font-weight: 600; }
+
+.button {
+  display: inline-block;
+  font: inherit;
+  font-weight: 600;
+  padding: 12px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+  margin-top: 8px;
+}
+
+.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  width: 100%;
+  text-align: center;
+}
+
+textarea, input[type="text"] {
+  width: 100%;
+  font: inherit;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+label { display: block; margin: 12px 0 4px; font-size: 0.9rem; }
+
+.list { list-style: none; padding: 0; margin: 12px 0 0; }
+
+.list li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.list li:first-child { border-top: none; }
+
+.list .name, .list a { overflow-wrap: anywhere; }
+
+.list a { color: var(--accent); font-weight: 600; }
+
+.list li.ok .muted { color: var(--ok); }
+
+.list li.failed .muted { color: var(--bad); }
+
+progress { width: 100%; height: 6px; }
+
+/* Kept in the layout (not display:none) so the label reliably opens the
+   picker on older iOS Safari. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+}
