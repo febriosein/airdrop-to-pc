@@ -594,9 +594,9 @@ Sama dengan Fase 1 di [rencana-berikutnya.md](rencana-berikutnya.md): daemon, IP
 | 1.4 | Visibilitas Off / 10 menit / Selalu | ✅ Selesai (`qd visibility`), default tersembunyi |
 | 1.5 | Daemon + file pengaturan + satu instance | ✅ Selesai (`qd daemon`). Log ke file dan jalan saat login belum |
 | 1.6 | IPC named pipe + perintah klien | ✅ Selesai (`qd status`, `pair`, `push`, `drops`, `pending`, `accept`, `reject`, `visibility`, `activity`, `stop`). Daftar akses pipa khusus pemilik belum ([ADR 0004](adr/0004-daemon-dan-ipc.md)) |
-| 1.7 | Threat model + ADR 0004 | 🟡 ADR 0004 selesai. Threat model belum |
+| 1.7 | Threat model + ADR 0004 | ✅ Selesai: [threat-model.md](threat-model.md), [ADR 0004](adr/0004-daemon-dan-ipc.md) |
 | 1.8 | Fuzz protokol kendali | ✅ Selesai (target `ipc_request`) |
-| 1.9 | Penyimpanan perangkat | ⚪ Belum |
+| 1.9 | Penyimpanan perangkat | ✅ Selesai bersama pairing sekali pakai dari I-2.1 ([ADR 0005](adr/0005-pairing-per-perangkat.md)): `qd pair`, `qd devices`, cabut per perangkat. Izin per perangkat dan ganti nama belum |
 | 1.10 | Kiriman dinamis + `qd push` | ✅ Selesai di jembatan dan daemon. Masih di API v1; "sudah diambil" berarti file diunduh penuh, belum konfirmasi dari Pintasan |
 | 1.11 | Crate `qd-win` | ⚪ Belum |
 

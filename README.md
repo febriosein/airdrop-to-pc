@@ -51,7 +51,8 @@ Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
 | Perintah | Guna |
 |---|---|
 | `qd status` | Keadaan daemon |
-| `qd pair` | QR untuk menghubungkan iPhone |
+| `qd pair` | QR sekali pakai untuk menghubungkan iPhone (berlaku 5 menit) |
+| `qd devices` | iPhone yang terhubung; `--revoke <n>` untuk mencabut satu perangkat |
 | `qd push <file>` | Tawarkan file ke iPhone (PC → iPhone) |
 | `qd drops` | Kiriman aktif; `--remove <n>` untuk menarik |
 | `qd visibility 10min` | Buat PC terlihat di Quick Share Android (`off`, `10min`, `always`) |
@@ -59,7 +60,9 @@ Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
 | `qd activity --follow` | Riwayat dan kejadian baru |
 | `qd stop` | Hentikan daemon |
 
-Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi secara default. Rancangannya: [docs/adr/0004-daemon-dan-ipc.md](docs/adr/0004-daemon-dan-ipc.md).
+Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi secara default. Setiap iPhone mendapat tokennya sendiri dan bisa dicabut terpisah.
+
+Rancangan dan keamanannya: [ADR 0004 (daemon)](docs/adr/0004-daemon-dan-ipc.md), [ADR 0005 (pairing)](docs/adr/0005-pairing-per-perangkat.md), [threat model](docs/threat-model.md).
 
 ## Menerima file dari Android (tanpa daemon)
 

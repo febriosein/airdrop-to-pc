@@ -36,10 +36,10 @@
 | Hal | Rencana |
 |---|---|
 | Membatalkan transfer yang sedang berjalan | Fase I-1, butuh kendali per sesi di penerima |
-| Daftar perangkat iPhone dan token per perangkat | Fase I-1/I-2 |
+| ~~Daftar perangkat iPhone dan token per perangkat~~ | Selesai, lihat [ADR 0005](0005-pairing-per-perangkat.md) |
 | Log ke file, jalan otomatis saat login | Bersama aplikasi tray (fase I-4) |
 | Notifikasi Windows untuk permintaan | Fase I-4. Sekarang: terminal daemon dan `qd pending` |
-| Model threat tertulis | Fase I-1 |
+| ~~Model threat tertulis~~ | Selesai, lihat [threat-model.md](../threat-model.md) |
 
 ## Konsekuensi
 
