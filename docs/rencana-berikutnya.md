@@ -6,6 +6,8 @@
 | Cakupan | Dari sekarang sampai v1.0 beta. Fase 0 tuntas → Fase 1–4 rinci, Fase 5–7 ringkas |
 | Rencana induk | [PLAN.md](../PLAN.md) (arsitektur, keamanan, legal). Dokumen ini menggantikan **jadwal** di PLAN.md §6 |
 
+> **Perubahan prioritas (22 Des 2026): jalur iOS ⇄ PC didahulukan.** Rincian dan jadwal barunya ada di [rencana-ios.md](rencana-ios.md). Dokumen itu menggantikan §5 (Fase 3) dan jadwal §8 di sini. Fase 1 tetap berlaku (dengan tambahan untuk iOS), dan Fase 2 (kirim ke Android) dikerjakan setelah beta iOS. Gerbang G0 bergeser ke 5 Januari 2027.
+
 ---
 
 ## 1. Posisi saat ini
@@ -38,7 +40,7 @@
 
 ### 2.1 Perbaiki crash yang ditemukan fuzzer harian
 
-> **Status (21 Des 2026): diperbaiki di kode, menunggu fuzz manual di CI.** Test regresi dan [docs/fuzzing.md](fuzzing.md) sudah diperbarui.
+> **Status: selesai.** Diperbaiki di commit `39f02c9`, dan fuzz harian CI 21 Des 2026 (10 menit per target) lulus pada commit itu. Test regresi dan [docs/fuzzing.md](fuzzing.md) sudah diperbarui.
 
 **Bug (terkonfirmasi lokal):** `sanitize_file_name("CON" + 197 spasi + "zzz")` menghasilkan `CON`, nama perangkat yang dilarang Windows.
 
@@ -116,6 +118,8 @@ Ditunda ke v1.x: *bandwidth upgrade* Quick Share lewat Wi-Fi Direct/hotspot.
 
 ## 5. Fase 3 — Kanal iPhone menjadi produk (3 minggu, ±17 Feb – 9 Mar 2027) → M2
 
+> Bagian ini digantikan oleh [rencana-ios.md](rencana-ios.md), yang lebih rinci dan dikerjakan lebih awal. Tabel di bawah dipertahankan sebagai catatan.
+
 | # | Pekerjaan | Selesai bila |
 |---|---|---|
 | 3.1 | **Pairing per perangkat.** QR hanya membawa kode pairing sekali pakai yang kedaluwarsa dalam 5 menit, ditukar dengan token khusus perangkat itu. Token disimpan sebagai hash. Daftar perangkat dan pencabutan lewat IPC | Screenshot QR lama tidak bisa dipakai; mencabut satu iPhone tidak mengganggu yang lain |
@@ -149,6 +153,8 @@ Ditunda ke v1.x: *bandwidth upgrade* Quick Share lewat Wi-Fi Direct/hotspot.
 ---
 
 ## 8. Jadwal
+
+> Jadwal ini digantikan oleh [rencana-ios.md §17](rencana-ios.md#17-tahapan-kerja). Diagram di bawah menunjukkan urutan sebelum jalur iOS didahulukan.
 
 ```mermaid
 gantt
