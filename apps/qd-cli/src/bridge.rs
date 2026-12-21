@@ -43,6 +43,12 @@ pub struct BridgeArgs {
     /// Jangan umumkan nama .local lewat mDNS
     #[arg(long)]
     no_mdns: bool,
+    /// Mode lab: halaman uji iOS (/lab) untuk spike S1.x. Hanya untuk pengujian.
+    #[arg(long)]
+    lab: bool,
+    /// File hasil lab (JSON per baris)
+    #[arg(long, default_value = "qd-lab-hasil.jsonl")]
+    lab_results: PathBuf,
 }
 
 fn token_path() -> PathBuf {
@@ -99,6 +105,11 @@ pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
     }
     config.confirm_uploads = args.confirm;
     config.outbox = args.share;
+    // Resolve now, so the path printed below is where results really go.
+    let lab_results = args
+        .lab
+        .then(|| std::path::absolute(&args.lab_results).unwrap_or(args.lab_results.clone()));
+    config.lab = lab_results.clone();
 
     let handler = Arc::new(CliBridgeHandler {
         prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -136,12 +147,20 @@ pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
     }
     println!();
 
+    if let Some(results) = &lab_results {
+        println!("MODE LAB AKTIF — hanya untuk pengujian di Wi-Fi tepercaya.");
+        println!("  Hasil dicatat ke : {}", results.display());
+        println!("  File yang diunggah otomatis bisa diunduh lagi oleh iPhone.\n");
+    }
     match qr_ip {
         Some(ip) => {
-            let page = format!("http://{ip}:{port}/#t={token}");
-            println!(
-                "Pindai QR ini dengan Kamera iPhone (Wi-Fi yang sama) untuk membuka halaman QuickDrop:"
-            );
+            let (path, what) = if lab_results.is_some() {
+                ("lab", "halaman lab")
+            } else {
+                ("", "halaman QuickDrop")
+            };
+            let page = format!("http://{ip}:{port}/{path}#t={token}");
+            println!("Pindai QR ini dengan Kamera iPhone (Wi-Fi yang sama) untuk membuka {what}:");
             crate::print_qr(&page);
             println!("Atau buka manual: {page}\n");
         }
@@ -205,6 +224,11 @@ impl BridgeHandler for CliBridgeHandler {
             BridgeEvent::AuthFailed { peer } => {
                 println!("[{peer}] PERINGATAN: permintaan dengan token salah ditolak")
             }
+            BridgeEvent::LabReport {
+                peer,
+                kind,
+                summary,
+            } => println!("[{}] LAB {kind}: {summary}", peer.ip()),
         }
     }
 

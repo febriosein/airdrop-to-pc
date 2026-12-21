@@ -3,7 +3,7 @@
 [![CI](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml/badge.svg)](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml)
 
 Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
-Rencana lengkap ada di [PLAN.md](PLAN.md), langkah berikutnya dan jadwal terbaru di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md).
+Rencana lengkap ada di [PLAN.md](PLAN.md). Prioritas saat ini adalah alur iPhone ⇄ PC: rincian dan jadwalnya di [docs/rencana-ios.md](docs/rencana-ios.md). Langkah umum lainnya di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md).
 
 > Status: **Fase 0 (spike kelayakan).** Kode di repo ini adalah prototipe, belum produk.
 
@@ -59,6 +59,7 @@ Pindai QR di terminal dengan Kamera iPhone, atau buat Pintasan "Kirim ke PC". Pa
 | `qd mdns-sniff --query` | [S0.5](docs/spikes/S0.5-mdns-sniff.md): apakah AirDrop iPhone memakai Wi-Fi biasa |
 | `qd ble-scan`, `qd ble-publish-test` | [S0.4](docs/spikes/S0.4-ble.md): Bluetooth LE di Windows |
 | `qd hotspot` | [S0.7](docs/spikes/S0.7-hotspot.md): hotspot Wi-Fi Direct dari PC |
+| `qd bridge --lab` | [S1](docs/spikes/S1-lab-ios.md): lab iOS, satu sesi untuk menguji semua asumsi iPhone |
 
 Urutan uji yang disarankan ada di [docs/spikes/README.md](docs/spikes/README.md).
 

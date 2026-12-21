@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-mobile-web-app-title" content="QD Lab">
+  <title>QuickDrop Lab</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>QuickDrop Lab</h1>
+      <p id="status" class="muted">Memeriksa…</p>
+    </header>
+
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section id="home-result" hidden>
+      <h2>Hasil uji Layar Utama</h2>
+      <p id="home-verdict" class="verdict"></p>
+      <dl id="home-facts" class="kv"></dl>
+      <p class="muted">Hasil ini sudah dikirim ke PC.</p>
+    </section>
+
+    <div id="lab" hidden>
+      <section>
+        <h2>1. Lingkungan</h2>
+        <dl id="env" class="kv"></dl>
+      </section>
+
+      <section>
+        <h2>2. Alamat .local</h2>
+        <p class="muted">Ketuk tautan ini. Bila halaman lab terbuka lagi, nama .local berfungsi di Safari.</p>
+        <a id="local-link" class="button" href="#">Buka lewat nama .local</a>
+        <p id="local-note" class="muted"></p>
+      </section>
+
+      <section>
+        <h2>3. Layar Utama</h2>
+        <ol class="steps">
+          <li>Ketuk <b>Varian A</b>. Di halaman yang terbuka: Bagikan → <b>Tambah ke Layar Utama</b>. Lalu buka ikonnya dari Layar Utama.</li>
+          <li>Kembali ke Safari dan ulangi untuk <b>Varian B</b>. Beri nama lain, misalnya "QD Lab B".</li>
+        </ol>
+        <a id="home-a" class="button" href="/lab?home=A">Varian A (cookie)</a>
+        <a id="home-b" class="button" href="#">Varian B (tautan mulai)</a>
+      </section>
+
+      <section>
+        <h2>4. Unggah per chunk</h2>
+        <p class="muted">Pilih video besar (500 MB atau lebih bila ada). Saat berjalan: kunci layar ±20 detik lalu buka lagi. Setelah itu pindah ke aplikasi lain ±20 detik lalu kembali.</p>
+        <label for="chunk-size">Ukuran chunk</label>
+        <select id="chunk-size">
+          <option value="4194304">4 MB</option>
+          <option value="8388608" selected>8 MB</option>
+          <option value="16777216">16 MB</option>
+        </select>
+        <label id="chunk-pick" class="button primary" for="chunk-file">Pilih file dan mulai</label>
+        <input id="chunk-file" type="file" class="visually-hidden">
+        <progress id="chunk-progress" max="1" value="0" hidden></progress>
+        <pre id="chunk-log" class="log" hidden></pre>
+      </section>
+
+      <section>
+        <h2>5. Format file yang tiba</h2>
+        <p class="muted">Pilih beberapa foto dan satu video pendek. Lalu kirim item yang sama lewat Pintasan "Kirim ke PC" dan bandingkan formatnya di tabel.</p>
+        <label class="button" for="plain-files">Unggah biasa</label>
+        <input id="plain-files" type="file" multiple class="visually-hidden">
+        <p id="plain-status" class="muted"></p>
+        <div class="scroll">
+          <table id="received">
+            <thead><tr><th>Nama</th><th>Ukuran</th><th>Format</th><th>Lewat</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <button id="refresh-received" class="button" type="button">Muat ulang</button>
+      </section>
+
+      <section>
+        <h2>6. Dari PC: unduh dan putar</h2>
+        <p class="muted">File yang sudah diunggah muncul di sini. Video: ketuk "Uji putar". Gambar: ketuk "Tampilkan", lalu tekan-lama gambarnya.</p>
+        <ul id="outbox" class="list"></ul>
+        <div id="preview"></div>
+        <button id="refresh-outbox" class="button" type="button">Muat ulang</button>
+      </section>
+
+      <section>
+        <h2>7. Pintasan</h2>
+        <p class="muted">Buat Pintasan bernama <b>QD Lab</b> sesuai panduan, lalu ketuk tombol di bawah.</p>
+        <a id="deeplink-ip" class="button" href="#">Jalankan QD Lab (alamat IP)</a>
+        <a id="deeplink-local" class="button" href="#">Jalankan QD Lab (.local)</a>
+        <label for="upload-url">URL unggah untuk Pintasan uji</label>
+        <input id="upload-url" type="text" readonly>
+        <label for="outbox-url">URL daftar unduhan untuk Pintasan uji</label>
+        <input id="outbox-url" type="text" readonly>
+      </section>
+
+      <section>
+        <h2>8. Catatan manual</h2>
+        <div id="manual"></div>
+      </section>
+
+      <p id="sent" class="muted"></p>
+    </div>
+  </main>
+  <script src="/lab/lab.js"></script>
+</body>
+</html>

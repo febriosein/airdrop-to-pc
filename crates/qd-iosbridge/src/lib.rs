@@ -10,8 +10,13 @@
 //! revealed to authenticated callers.
 //!
 //! Status: Fase 0 spikes S0.2 / S0.3. Plain HTTP on the LAN; see PLAN.md §5.
+//!
+//! With [`BridgeConfig::lab`] set, experimental `/lab` routes are added for
+//! the iOS spikes in docs/rencana-ios.md §16. They are not part of the API.
 
+mod lab;
 pub mod mdns;
+pub mod range;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,11 +40,13 @@ use qd_security::{FinishedFile, IncomingFile, SinkError, is_potentially_dangerou
 use rand::RngCore;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 pub use mdns::hostname_for;
+use range::{ByteRange, parse_range};
 
 /// Fixed default port, so a Shortcut configured once keeps working.
 pub const DEFAULT_PORT: u16 = 53880;
@@ -102,6 +109,9 @@ pub struct BridgeConfig {
     pub confirm_uploads: bool,
     /// Files the phone may download.
     pub outbox: Vec<PathBuf>,
+    /// Enables the experimental `/lab` routes and appends their results
+    /// (JSON lines) to this file. For device spikes only.
+    pub lab: Option<PathBuf>,
 }
 
 impl BridgeConfig {
@@ -119,6 +129,7 @@ impl BridgeConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
             confirm_uploads: false,
             outbox: Vec::new(),
+            lab: None,
         }
     }
 }
@@ -159,6 +170,12 @@ pub enum BridgeEvent {
     AuthFailed {
         peer: SocketAddr,
     },
+    /// A result recorded by the lab page or a lab probe.
+    LabReport {
+        peer: SocketAddr,
+        kind: String,
+        summary: String,
+    },
 }
 
 /// Shown to the user when `confirm_uploads` is on.
@@ -189,9 +206,10 @@ struct AppState {
     config: BridgeConfig,
     handler: Arc<dyn BridgeHandler>,
     /// Download key → file.
-    outbox: HashMap<String, OutboxItem>,
+    outbox: Mutex<HashMap<String, OutboxItem>>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     port: u16,
+    lab: Option<lab::LabState>,
 }
 
 type Shared = Arc<AppState>;
@@ -237,12 +255,14 @@ impl Bridge {
             ),
             None => None,
         };
+        let lab = config.lab.clone().map(lab::LabState::new);
         let state = Arc::new(AppState {
             config,
             handler,
-            outbox,
+            outbox: Mutex::new(outbox),
             auth_failures: Mutex::new(HashMap::new()),
             port,
+            lab,
         });
         Ok(Self {
             listener,
@@ -280,7 +300,7 @@ fn shortcut_base_url(state: &AppState) -> Option<String> {
 }
 
 fn router(state: Shared) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
@@ -295,7 +315,13 @@ fn router(state: Shared) -> Router {
             post(receive_text).layer(DefaultBodyLimit::max(MAX_TEXT)),
         )
         .route("/api/v1/outbox", get(list_outbox))
-        .route("/d/{key}/{name}", get(download))
+        .route("/d/{key}/{name}", get(download));
+    let router = if state.lab.is_some() {
+        lab::add_routes(router, state.clone())
+    } else {
+        router
+    };
+    router
         .layer(middleware::map_response(security_headers))
         .with_state(state)
 }
@@ -544,26 +570,34 @@ struct UploadResponse {
     texts: usize,
 }
 
-fn report_saved(
-    state: &AppState,
+/// Announces a saved file. In lab mode it is also inspected, recorded and
+/// offered back for download (`via` says which upload path delivered it).
+async fn report_saved(
+    state: &Shared,
     peer: SocketAddr,
     finished: FinishedFile,
     bytes: u64,
     started: Instant,
+    via: &'static str,
+    headers: &HeaderMap,
 ) -> SavedFile {
     let name = finished
         .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let seconds = started.elapsed().as_secs_f64();
     state.handler.on_event(BridgeEvent::FileSaved {
         peer,
         dangerous: is_potentially_dangerous(&name),
-        path: finished.path,
+        path: finished.path.clone(),
         bytes,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds,
         motw_error: finished.motw_error.map(|e| e.to_string()),
     });
+    if state.lab.is_some() {
+        lab::record_upload(state, peer, finished.path, bytes, seconds, via, headers).await;
+    }
     SavedFile { name, bytes }
 }
 
@@ -618,7 +652,9 @@ async fn upload_raw(
 
     match result {
         Ok((finished, bytes)) => Ok(Json(UploadResponse {
-            saved: vec![report_saved(&state, peer, finished, bytes, started)],
+            saved: vec![
+                report_saved(&state, peer, finished, bytes, started, "raw", &headers).await,
+            ],
             texts: 0,
         })),
         Err(e) => {
@@ -683,9 +719,18 @@ async fn upload_multipart(
             }
             .await;
             match result {
-                Ok((finished, bytes)) => response
-                    .saved
-                    .push(report_saved(&state, peer, finished, bytes, started)),
+                Ok((finished, bytes)) => response.saved.push(
+                    report_saved(
+                        &state,
+                        peer,
+                        finished,
+                        bytes,
+                        started,
+                        "multipart",
+                        &headers,
+                    )
+                    .await,
+                ),
                 Err(e) => {
                     state.handler.on_event(BridgeEvent::UploadFailed {
                         peer,
@@ -768,6 +813,8 @@ async fn list_outbox(
         .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
     let mut files: Vec<OutboxEntry> = state
         .outbox
+        .lock()
+        .expect("outbox lock")
         .iter()
         .map(|(key, item)| OutboxEntry {
             name: item.name.clone(),
@@ -779,32 +826,81 @@ async fn list_outbox(
     Ok(Json(OutboxResponse { files }))
 }
 
+/// `GET /d/{key}/{name}`: one shared file. Supports a single byte range, so
+/// Safari can play video from the link and downloads can resume.
 async fn download(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     UrlPath((key, _name)): UrlPath<(String, String)>,
+    request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let item = state.outbox.get(&key).ok_or(ApiError::NotFound)?;
-    let file = tokio::fs::File::open(&item.path)
+    let (name, path) = {
+        let outbox = state.outbox.lock().expect("outbox lock");
+        let item = outbox.get(&key).ok_or(ApiError::NotFound)?;
+        (item.name.clone(), item.path.clone())
+    };
+    let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| ApiError::NotFound)?;
-    state.handler.on_event(BridgeEvent::DownloadStarted {
-        peer,
-        name: item.name.clone(),
-        size: item.size,
-    });
+    let size = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::Internal(format!("gagal membaca file: {e}")))?
+        .len();
+
+    let range_header = request_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let range = range_header.map_or(ByteRange::Full, |v| parse_range(v, size));
+    if let (Some(lab), Some(value)) = (&state.lab, range_header) {
+        lab.note_range(&state, peer, &name, value, &request_headers);
+    }
+
+    let (status, start, length) = match range {
+        ByteRange::Full => (StatusCode::OK, 0, size),
+        ByteRange::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        ByteRange::Unsatisfiable => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            return Ok(response);
+        }
+    };
+    // Video players ask for many ranges; announce only the start of a file.
+    if start == 0 {
+        state.handler.on_event(BridgeEvent::DownloadStarted {
+            peer,
+            name: name.clone(),
+            size,
+        });
+    }
+    if start > 0 {
+        file.seek(io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| ApiError::Internal(format!("gagal membaca file: {e}")))?;
+    }
+
     let disposition = format!(
         "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        ascii_fallback(&item.name),
-        percent_encode(&item.name)
+        ascii_fallback(&name),
+        percent_encode(&name)
     );
-    let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
+    let mut response = Body::from_stream(ReaderStream::new(file.take(length))).into_response();
+    *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(mime_for(&item.name)),
+        HeaderValue::from_static(mime_for(&name)),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(item.size));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        let content_range = format!("bytes {start}-{}/{size}", start + length - 1);
+        if let Ok(value) = HeaderValue::from_str(&content_range) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -847,6 +943,8 @@ fn mime_for(name: &str) -> &'static str {
         "heic" => "image/heic",
         "webp" => "image/webp",
         "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "heif" => "image/heif",
         "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
