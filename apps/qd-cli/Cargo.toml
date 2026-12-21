@@ -16,6 +16,9 @@ path = "src/main.rs"
 [dependencies]
 qd-quickshare = { path = "../../crates/qd-quickshare" }
 qd-iosbridge = { path = "../../crates/qd-iosbridge" }
+qd-daemon = { path = "../../crates/qd-daemon" }
+qd-ipc = { path = "../../crates/qd-ipc" }
+serde_json = "1"
 qrcode = { version = "0.14", default-features = false }
 qd-ble = { path = "../../crates/qd-ble" }
 qd-direct = { path = "../../crates/qd-direct" }

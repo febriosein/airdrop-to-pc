@@ -47,3 +47,10 @@ path = "fuzz_targets/ble_classify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ipc_request"
+path = "fuzz_targets/ipc_request.rs"
+test = false
+doc = false
+bench = false

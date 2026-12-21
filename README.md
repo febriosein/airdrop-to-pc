@@ -5,7 +5,7 @@
 Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
 Rencana lengkap ada di [PLAN.md](PLAN.md). Prioritas saat ini adalah alur iPhone ⇄ PC: rincian dan jadwalnya di [docs/rencana-ios.md](docs/rencana-ios.md). Langkah umum lainnya di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md).
 
-> Status: **Fase 0 (spike kelayakan).** Kode di repo ini adalah prototipe, belum produk.
+> Status: **Fase 0 (spike kelayakan) dan awal fase I-1 (fondasi).** Kode di repo ini adalah prototipe, belum produk. Belum ada alur yang diuji dengan ponsel sungguhan.
 
 ## Struktur
 
@@ -16,6 +16,8 @@ Rencana lengkap ada di [PLAN.md](PLAN.md). Prioritas saat ini adalah alur iPhone
 | `crates/qd-iosbridge` | Jembatan HTTP untuk iPhone/iPad: Pintasan dan halaman Safari via QR |
 | `crates/qd-ble` | Bluetooth LE: klasifikasi iklan, scan, dan uji publish (WinRT) |
 | `crates/qd-direct` | Mode langsung: hotspot Wi-Fi Direct legacy dari PC (WinRT) |
+| `crates/qd-ipc` | Protokol kendali daemon ⇄ klien: JSON per baris lewat named pipe |
+| `crates/qd-daemon` | Layanan latar: Quick Share + jembatan iPhone, persetujuan, kiriman, visibilitas |
 | `crates/qd-fuzz` | Badan fuzzing untuk parser dan sesi penerima (dipakai `fuzz/` dan uji asap) |
 | `fuzz/` | Target cargo-fuzz (nightly, Linux) |
 | `apps/qd-cli` | CLI `qd` untuk spike dan pengujian |
@@ -36,7 +38,30 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 CI GitHub Actions menjalankan pemeriksaan yang sama di Windows, test crate protokol di Linux, dan fuzzing (cargo-fuzz) setiap push dan setiap hari. Detail target fuzz dan temuannya: [docs/fuzzing.md](docs/fuzzing.md).
 
-## Menerima file dari Android
+## Layanan latar (daemon)
+
+Satu proses untuk Android dan iPhone sekaligus. Jalankan di satu terminal:
+
+```powershell
+cargo run --release -p qd-cli -- daemon
+```
+
+Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
+
+| Perintah | Guna |
+|---|---|
+| `qd status` | Keadaan daemon |
+| `qd pair` | QR untuk menghubungkan iPhone |
+| `qd push <file>` | Tawarkan file ke iPhone (PC → iPhone) |
+| `qd drops` | Kiriman aktif; `--remove <n>` untuk menarik |
+| `qd visibility 10min` | Buat PC terlihat di Quick Share Android (`off`, `10min`, `always`) |
+| `qd pending`, `qd accept <n>`, `qd reject <n>` | Transfer yang menunggu jawaban |
+| `qd activity --follow` | Riwayat dan kejadian baru |
+| `qd stop` | Hentikan daemon |
+
+Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi secara default. Rancangannya: [docs/adr/0004-daemon-dan-ipc.md](docs/adr/0004-daemon-dan-ipc.md).
+
+## Menerima file dari Android (tanpa daemon)
 
 ```powershell
 cargo run --release -p qd-cli -- receive
@@ -44,7 +69,7 @@ cargo run --release -p qd-cli -- receive
 
 Panduan lengkap dan pemecahan masalah: [docs/spikes/S0.1-quickshare-lan.md](docs/spikes/S0.1-quickshare-lan.md).
 
-## Berbagi dengan iPhone/iPad
+## Berbagi dengan iPhone/iPad (tanpa daemon)
 
 ```powershell
 cargo run --release -p qd-cli -- bridge

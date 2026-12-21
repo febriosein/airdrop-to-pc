@@ -216,3 +216,72 @@ fn harness_declined_transfer_writes_nothing() {
     });
     assert!(saved.is_empty(), "{saved:?}");
 }
+
+#[test]
+fn ipc_request_survives_random_and_structured_input() {
+    for input in random_inputs(6, 3000, 400) {
+        qd_fuzz::ipc_request(&input);
+    }
+    // Random bytes almost never form JSON, so also build lines from pieces of
+    // real requests.
+    const PIECES: &[&str] = &[
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        ",",
+        "\"",
+        "\n",
+        "\r\n",
+        " ",
+        "\\",
+        "null",
+        "true",
+        "-1",
+        "0",
+        "1",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1e99",
+        "\"id\"",
+        "\"cmd\"",
+        "\"hello\"",
+        "\"status\"",
+        "\"push\"",
+        "\"paths\"",
+        "\"accept\"",
+        "\"request\"",
+        "\"visibility\"",
+        "\"mode\"",
+        "\"ten-minutes\"",
+        "\"secret\"",
+        "\"protocol\"",
+        "\"ttl_seconds\"",
+        "\"C:\\\\a.txt\"",
+        "\"\\u0000\"",
+        "\"é\"",
+    ];
+    let mut rng = StdRng::seed_from_u64(8);
+    for _ in 0..20_000 {
+        let line: String = (0..rng.gen_range(1..24))
+            .map(|_| PIECES[rng.gen_range(0..PIECES.len())])
+            .collect();
+        qd_fuzz::ipc_request(line.as_bytes());
+    }
+    // Real requests round-trip.
+    for line in [
+        r#"{"id":1,"cmd":"hello","protocol":1,"secret":"s"}"#,
+        r#"{"id":2,"cmd":"push","paths":["C:\\a.txt","b"],"ttl_seconds":0}"#,
+        r#"{"id":3,"cmd":"visibility","mode":"ten-minutes"}"#,
+        r#"{"id":4,"cmd":"activity"}"#,
+    ] {
+        assert!(qd_ipc::parse_request(line.as_bytes()).is_ok(), "{line}");
+        qd_fuzz::ipc_request(line.as_bytes());
+    }
+    // A line over the cap is refused, not truncated into something valid.
+    let mut huge = br#"{"id":1,"cmd":"status","x":""#.to_vec();
+    huge.resize(qd_ipc::MAX_LINE + 100, b'a');
+    huge.extend_from_slice(b"\"}\n");
+    qd_fuzz::ipc_request(&huge);
+}

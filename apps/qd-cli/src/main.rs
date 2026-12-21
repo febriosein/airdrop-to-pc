@@ -1,6 +1,8 @@
 //! `qd` — QuickDrop development CLI for the Fase 0 spikes.
 
 mod bridge;
+#[cfg(windows)]
+mod daemon;
 mod mdns_sniff;
 mod radio;
 
@@ -48,6 +50,48 @@ enum Command {
     BlePublishTest(radio::BlePublishArgs),
     /// [S0.7] Hotspot Wi-Fi Direct dari PC untuk mode tanpa router
     Hotspot(radio::HotspotArgs),
+    /// Jalankan layanan QuickDrop (Quick Share + jembatan iPhone) di terminal ini
+    #[cfg(windows)]
+    Daemon(daemon::DaemonArgs),
+    /// Status daemon yang sedang berjalan
+    #[cfg(windows)]
+    Status,
+    /// Tampilkan QR untuk menghubungkan iPhone ke daemon
+    #[cfg(windows)]
+    Pair,
+    /// Tawarkan file ke iPhone (PC → iPhone)
+    #[cfg(windows)]
+    Push(daemon::PushArgs),
+    /// Daftar kiriman untuk iPhone, atau tarik satu kiriman
+    #[cfg(windows)]
+    Drops(daemon::DropsArgs),
+    /// Permintaan transfer yang menunggu jawaban
+    #[cfg(windows)]
+    Pending,
+    /// Terima permintaan transfer
+    #[cfg(windows)]
+    Accept {
+        /// Nomor permintaan (lihat: qd pending)
+        request: u64,
+    },
+    /// Tolak permintaan transfer
+    #[cfg(windows)]
+    Reject {
+        /// Nomor permintaan (lihat: qd pending)
+        request: u64,
+    },
+    /// Atur apakah Android bisa menemukan PC lewat Quick Share
+    #[cfg(windows)]
+    Visibility {
+        #[arg(value_enum)]
+        mode: daemon::VisibilityArg,
+    },
+    /// Riwayat kejadian di daemon
+    #[cfg(windows)]
+    Activity(daemon::ActivityArgs),
+    /// Hentikan daemon
+    #[cfg(windows)]
+    Stop,
 }
 
 #[derive(clap::Args)]
@@ -111,7 +155,7 @@ impl From<OsArg> for ReportedOs {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let default_filter = if cli.verbose {
-        "qd_quickshare=debug,qd_iosbridge=debug,warn"
+        "qd_quickshare=debug,qd_iosbridge=debug,qd_daemon=debug,warn"
     } else {
         "warn"
     };
@@ -136,6 +180,28 @@ async fn main() -> anyhow::Result<()> {
             tokio::task::spawn_blocking(move || radio::ble_publish_test(args)).await?
         }
         Command::Hotspot(args) => radio::hotspot(args).await,
+        #[cfg(windows)]
+        Command::Daemon(args) => daemon::run_daemon(args).await,
+        #[cfg(windows)]
+        Command::Status => daemon::status().await,
+        #[cfg(windows)]
+        Command::Pair => daemon::pair().await,
+        #[cfg(windows)]
+        Command::Push(args) => daemon::push(args).await,
+        #[cfg(windows)]
+        Command::Drops(args) => daemon::drops(args).await,
+        #[cfg(windows)]
+        Command::Pending => daemon::pending().await,
+        #[cfg(windows)]
+        Command::Accept { request } => daemon::decide(request, true).await,
+        #[cfg(windows)]
+        Command::Reject { request } => daemon::decide(request, false).await,
+        #[cfg(windows)]
+        Command::Visibility { mode } => daemon::visibility(mode).await,
+        #[cfg(windows)]
+        Command::Activity(args) => daemon::activity(args).await,
+        #[cfg(windows)]
+        Command::Stop => daemon::stop().await,
     }
 }
 
@@ -186,8 +252,8 @@ async fn receive(args: ReceiveArgs) -> anyhow::Result<()> {
     );
     println!("  Port TCP : {}", addr.port());
     println!("  Folder   : {}", out.display());
-    match receiver.advertisement() {
-        Some(ad) => println!("  mDNS     : {} ({})", ad.fullname(), ad.hostname()),
+    match receiver.control().advertised_names() {
+        Some((service, host)) => println!("  mDNS     : {service} ({host})"),
         None => println!("  mDNS     : mati (--no-mdns)"),
     }
     if args.auto_accept {

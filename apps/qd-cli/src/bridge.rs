@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::human_size;
 use anyhow::Context;
+use qd_daemon::config::{bridge_token_path, is_valid_token, load_or_create_bridge_token};
 use qd_iosbridge::{
     Bridge, BridgeConfig, BridgeEvent, BridgeHandler, ConsentFuture, DEFAULT_PORT, UploadRequest,
 };
@@ -51,38 +52,6 @@ pub struct BridgeArgs {
     lab_results: PathBuf,
 }
 
-fn token_path() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|dir| PathBuf::from(dir).join("QuickDrop").join("bridge-token"))
-        .unwrap_or_else(|| PathBuf::from(".quickdrop-bridge-token"))
-}
-
-fn is_valid_token(token: &str) -> bool {
-    token.len() >= 22
-        && token
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-/// Loads the saved pairing token, or creates and saves a new one.
-fn load_or_create_token(rotate: bool) -> anyhow::Result<String> {
-    let path = token_path();
-    if !rotate {
-        if let Ok(saved) = std::fs::read_to_string(&path) {
-            let saved = saved.trim().to_string();
-            if is_valid_token(&saved) {
-                return Ok(saved);
-            }
-        }
-    }
-    let token = qd_iosbridge::generate_token();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("gagal membuat {}", dir.display()))?;
-    }
-    std::fs::write(&path, &token).with_context(|| format!("gagal menyimpan {}", path.display()))?;
-    Ok(token)
-}
-
 pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
     let name = args
         .name
@@ -92,7 +61,9 @@ pub async fn run(args: BridgeArgs, default_out: PathBuf) -> anyhow::Result<()> {
     let token = match args.token {
         Some(token) if is_valid_token(&token) => token,
         Some(_) => anyhow::bail!("--token minimal 22 karakter [A-Za-z0-9_-]"),
-        None => load_or_create_token(args.new_token)?,
+        // The same token file the daemon uses, so a paired iPhone works with both.
+        None => load_or_create_bridge_token(&bridge_token_path(), args.new_token)
+            .context("gagal membaca atau membuat token")?,
     };
 
     let mut config = BridgeConfig::new(name.clone(), out.clone(), token.clone());
@@ -229,6 +200,7 @@ impl BridgeHandler for CliBridgeHandler {
                 kind,
                 summary,
             } => println!("[{}] LAB {kind}: {summary}", peer.ip()),
+            BridgeEvent::DropFetched { id } => println!("kiriman #{id} sudah diambil seluruhnya"),
         }
     }
 

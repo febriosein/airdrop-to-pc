@@ -234,3 +234,44 @@ async fn garbage_before_handshake_is_rejected_quickly() {
     assert!(handler.requests.lock().unwrap().is_empty());
     assert!(visible_files(dir.path()).is_empty());
 }
+
+#[tokio::test]
+async fn hidden_receiver_drops_new_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = TestHandler::new(true);
+    let mut config = ReceiverConfig::new("PC Uji", dir.path());
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    config.advertise = false;
+    config.visible = false;
+    let receiver = Receiver::bind(config).await.unwrap();
+    let addr = receiver.local_addr().unwrap();
+    let control = receiver.control();
+    tokio::spawn(receiver.run(handler.clone()));
+    assert!(!control.is_visible());
+
+    // Hidden: the connection is closed before any protocol exchange.
+    let hidden = send_to(
+        addr,
+        "Pixel Uji",
+        vec![OutgoingFile::new("a.txt", b"x".to_vec())],
+        vec![],
+    )
+    .await;
+    assert!(hidden.is_err(), "{hidden:?}");
+    assert!(handler.events().is_empty());
+    assert!(visible_files(dir.path()).is_empty());
+
+    // Visible again: the same receiver accepts transfers.
+    control.set_visible(true).unwrap();
+    let report = send_to(
+        addr,
+        "Pixel Uji",
+        vec![OutgoingFile::new("a.txt", b"x".to_vec())],
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(report.accepted);
+    handler.wait_for_end().await;
+    assert_eq!(visible_files(dir.path()), vec!["a.txt"]);
+}

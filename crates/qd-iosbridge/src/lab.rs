@@ -34,8 +34,8 @@ use subtle::ConstantTimeEq;
 use tracing::warn;
 
 use super::{
-    ApiError, BridgeEvent, MAX_UPLOAD, OutboxItem, Shared, WRITE_BATCH, authorize, generate_token,
-    join_error, report_saved,
+    ApiError, BridgeEvent, MAX_UPLOAD, Shared, WRITE_BATCH, authorize, generate_token, join_error,
+    report_saved,
 };
 
 const LAB_HTML: &str = include_str!("../web/lab.html");
@@ -492,15 +492,8 @@ pub(crate) async fn record_upload(
     }
     {
         let mut outbox = state.outbox.lock().expect("outbox lock");
-        if outbox.len() < MAX_LISTED {
-            outbox.insert(
-                generate_token(),
-                OutboxItem {
-                    name: name.clone(),
-                    path,
-                    size: bytes,
-                },
-            );
+        if outbox.drop_count() < MAX_LISTED {
+            outbox.add(vec![(name.clone(), path, bytes)], None);
         }
     }
     let rate = if seconds > 0.0 {

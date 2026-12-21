@@ -315,3 +315,112 @@ async fn confirm_mode_decline_writes_nothing() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(saved_files(&dir.path().join("masuk")).is_empty());
 }
+
+#[tokio::test]
+async fn drops_can_be_added_and_removed_while_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, b"isi a").unwrap();
+    std::fs::write(&b, b"isi b").unwrap();
+
+    let mut config = BridgeConfig::new("PC Uji", dir.path().join("masuk"), TOKEN);
+    config.bind_addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    config.hostname = None;
+    let recorder = Arc::new(Recorder {
+        accept: true,
+        events: Mutex::new(Vec::new()),
+    });
+    let bridge = Bridge::bind(config, recorder.clone()).await.unwrap();
+    let base = format!("http://{}", bridge.local_addr().unwrap());
+    let handle = bridge.handle();
+    tokio::spawn(bridge.run());
+    let client = reqwest::Client::new();
+    let listing = || async {
+        client
+            .get(format!("{base}/api/v1/outbox"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    assert!(handle.drops().is_empty());
+    assert_eq!(listing().await["files"].as_array().unwrap().len(), 0);
+
+    // A drop added after start-up shows up without restarting anything.
+    let first = handle.add_drop(&[a.clone(), b.clone()], None).unwrap();
+    assert_eq!(first.items.len(), 2);
+    let files = listing().await["files"].as_array().unwrap().clone();
+    let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+
+    // A range request is a preview and does not count as fetching.
+    let url_a = files[0]["url"].as_str().unwrap();
+    let url_b = files[1]["url"].as_str().unwrap();
+    let preview = client
+        .get(url_a)
+        .header("Range", "bytes=0-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(handle.drops()[0].fetched_items(), 0);
+
+    assert_eq!(
+        client
+            .get(url_a)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"isi a"
+    );
+    assert_eq!(handle.drops()[0].fetched_items(), 1);
+    assert!(!handle.drops()[0].is_fetched());
+    client
+        .get(url_b)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(handle.drops()[0].is_fetched());
+    let fetched_events = recorder
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, BridgeEvent::DropFetched { id } if *id == first.id))
+        .count();
+    assert_eq!(fetched_events, 1);
+
+    // Removing the drop invalidates its links.
+    assert!(handle.remove_drop(first.id));
+    assert!(!handle.remove_drop(first.id));
+    assert_eq!(
+        client.get(url_a).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(listing().await["files"].as_array().unwrap().len(), 0);
+
+    // Expired drops disappear on their own; bad input is refused.
+    handle
+        .add_drop(std::slice::from_ref(&a), Some(std::time::Duration::ZERO))
+        .unwrap();
+    assert!(handle.drops().is_empty());
+    assert!(handle.add_drop(&[], None).is_err());
+    assert!(handle.add_drop(&[dir.path().to_path_buf()], None).is_err());
+    assert!(
+        handle
+            .add_drop(&[dir.path().join("tidak-ada.txt")], None)
+            .is_err()
+    );
+}

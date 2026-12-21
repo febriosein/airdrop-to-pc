@@ -143,3 +143,26 @@ pub fn ble_classify(data: &[u8]) {
         "not sorted/deduplicated: {kinds:?}"
     );
 }
+
+/// Control-protocol input (`qd-ipc`): line framing respects its size cap,
+/// parsing never panics, and whatever parses survives being written back and
+/// parsed again.
+pub fn ipc_request(data: &[u8]) {
+    let lines = session::block_on(async {
+        let mut reader = tokio::io::BufReader::new(data);
+        let mut lines = Vec::new();
+        while let Ok(Some(line)) = qd_ipc::read_line(&mut reader).await {
+            lines.push(line);
+        }
+        lines
+    });
+    for line in lines {
+        assert!(line.len() <= qd_ipc::MAX_LINE, "line over the cap");
+        assert!(!line.contains(&b'\n'), "newline inside a line");
+        if let Ok(request) = qd_ipc::parse_request(&line) {
+            let written = serde_json::to_vec(&request).expect("a parsed request serializes");
+            let again = qd_ipc::parse_request(&written).expect("and parses again");
+            assert_eq!(again, request);
+        }
+    }
+}

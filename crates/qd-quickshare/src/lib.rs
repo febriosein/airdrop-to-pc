@@ -20,7 +20,7 @@ pub use endpoint::{DeviceType, LocalEndpoint, SERVICE_TYPE};
 pub use error::SessionError;
 pub use frames::ReportedOs;
 pub use receiver::{
-    ConsentFuture, OfferedFile, OfferedText, Receiver, ReceiverConfig, ReceiverEvent,
-    ReceiverHandler, TextKind, TransferRequest,
+    ConsentFuture, OfferedFile, OfferedText, Receiver, ReceiverConfig, ReceiverControl,
+    ReceiverEvent, ReceiverHandler, TextKind, TransferRequest,
 };
 pub use sender::{OutgoingFile, SendReport, send_to};

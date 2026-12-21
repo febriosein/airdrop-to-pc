@@ -584,6 +584,22 @@ Sama dengan Fase 1 di [rencana-berikutnya.md](rencana-berikutnya.md): daemon, IP
 | 1.10 | Model "kiriman" di `qd-core` (status, kedaluwarsa, target) + perintah IPC | `qd push <file>` membuat kiriman tanpa memulai ulang daemon |
 | 1.11 | Crate `qd-win` (cegah tidur, clipboard, Send To) | Satu-satunya tempat `unsafe`, dengan tinjauan |
 
+**Status I-1 (22 Des 2026, dimulai lebih awal karena tidak bergantung pada hasil uji perangkat):**
+
+| # | Pekerjaan | Status |
+|---|---|---|
+| 1.1 | Penulisan file async di penerima Quick Share | ✅ Selesai. Test beban dengan disk lambat tiruan belum dibuat |
+| 1.2 | Model transfer bersama | 🟡 Sebagian: log kejadian dan aliran peristiwa bersama untuk kedua kanal. Model `Transfer` dengan status per transfer belum |
+| 1.3 | Batalkan dari PC | ⚪ Belum |
+| 1.4 | Visibilitas Off / 10 menit / Selalu | ✅ Selesai (`qd visibility`), default tersembunyi |
+| 1.5 | Daemon + file pengaturan + satu instance | ✅ Selesai (`qd daemon`). Log ke file dan jalan saat login belum |
+| 1.6 | IPC named pipe + perintah klien | ✅ Selesai (`qd status`, `pair`, `push`, `drops`, `pending`, `accept`, `reject`, `visibility`, `activity`, `stop`). Daftar akses pipa khusus pemilik belum ([ADR 0004](adr/0004-daemon-dan-ipc.md)) |
+| 1.7 | Threat model + ADR 0004 | 🟡 ADR 0004 selesai. Threat model belum |
+| 1.8 | Fuzz protokol kendali | ✅ Selesai (target `ipc_request`) |
+| 1.9 | Penyimpanan perangkat | ⚪ Belum |
+| 1.10 | Kiriman dinamis + `qd push` | ✅ Selesai di jembatan dan daemon. Masih di API v1; "sudah diambil" berarti file diunduh penuh, belum konfirmasi dari Pintasan |
+| 1.11 | Crate `qd-win` | ⚪ Belum |
+
 ### I-2 — API v2 (3 minggu, 26 Jan – 15 Feb 2027)
 
 | # | Pekerjaan | Selesai bila |

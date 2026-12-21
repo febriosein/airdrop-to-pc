@@ -52,7 +52,7 @@ jobs:
       # The Windows-only parts (WinRT BLE / Wi-Fi Direct, the CLI) are skipped;
       # the protocol and parsing code must stay portable.
       - name: Test
-        run: cargo test -p qd-security -p qd-quickshare -p qd-iosbridge -p qd-ble -p qd-fuzz
+        run: cargo test -p qd-security -p qd-quickshare -p qd-iosbridge -p qd-ble -p qd-ipc -p qd-daemon -p qd-fuzz
 
   fuzz:
     name: Fuzz (cargo-fuzz)
@@ -77,7 +77,7 @@ jobs:
           restore-keys: fuzz-corpus-
       - name: Run targets
         run: |
-          for target in quickshare_decode quickshare_session file_name ble_classify; do
+          for target in quickshare_decode quickshare_session file_name ble_classify ipc_request; do
             echo "::group::$target ($FUZZ_SECONDS s)"
             cargo fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048
             echo "::endgroup::"

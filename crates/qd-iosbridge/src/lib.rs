@@ -16,6 +16,7 @@
 
 mod lab;
 pub mod mdns;
+mod outbox;
 pub mod range;
 
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 pub use mdns::hostname_for;
+use outbox::Outbox;
+pub use outbox::{DropInfo, DropItem};
 use range::{ByteRange, parse_range};
 
 /// Fixed default port, so a Shortcut configured once keeps working.
@@ -170,6 +173,10 @@ pub enum BridgeEvent {
     AuthFailed {
         peer: SocketAddr,
     },
+    /// Every file of a drop has been downloaded in full at least once.
+    DropFetched {
+        id: u64,
+    },
     /// A result recorded by the lab page or a lab probe.
     LabReport {
         peer: SocketAddr,
@@ -196,17 +203,11 @@ pub trait BridgeHandler: Send + Sync + 'static {
     fn confirm_upload(&self, request: UploadRequest) -> ConsentFuture;
 }
 
-struct OutboxItem {
-    name: String,
-    path: PathBuf,
-    size: u64,
-}
-
 struct AppState {
     config: BridgeConfig,
     handler: Arc<dyn BridgeHandler>,
-    /// Download key → file.
-    outbox: Mutex<HashMap<String, OutboxItem>>,
+    /// Files the phone may download.
+    outbox: Mutex<Outbox>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     port: u16,
     lab: Option<lab::LabState>,
@@ -214,18 +215,13 @@ struct AppState {
 
 type Shared = Arc<AppState>;
 
-/// A bound bridge, ready to [`Bridge::run`].
-pub struct Bridge {
-    listener: TcpListener,
-    state: Shared,
-    advertisement: Option<mdns::Advertisement>,
-}
-
-impl Bridge {
-    pub async fn bind(config: BridgeConfig, handler: Arc<dyn BridgeHandler>) -> io::Result<Self> {
-        let mut outbox = HashMap::new();
-        for path in &config.outbox {
-            let meta = std::fs::metadata(path)?;
+/// `(name, path, size)` for each path, which must all be existing files.
+fn describe_files(paths: &[PathBuf]) -> io::Result<Vec<(String, PathBuf, u64)>> {
+    paths
+        .iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
             if !meta.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -236,14 +232,73 @@ impl Bridge {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".into());
-            outbox.insert(
-                generate_token(),
-                OutboxItem {
-                    name,
-                    path: path.clone(),
-                    size: meta.len(),
-                },
-            );
+            Ok((name, path.clone(), meta.len()))
+        })
+        .collect()
+}
+
+/// Controls a running bridge: what it offers to phones.
+#[derive(Clone)]
+pub struct BridgeHandle {
+    state: Shared,
+}
+
+impl BridgeHandle {
+    /// Offers `paths` to phones as one drop. `ttl = None` keeps it until it
+    /// is removed.
+    pub fn add_drop(&self, paths: &[PathBuf], ttl: Option<Duration>) -> io::Result<DropInfo> {
+        if paths.is_empty() || paths.len() > outbox::MAX_DROP_ITEMS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("satu kiriman berisi 1–{} file", outbox::MAX_DROP_ITEMS),
+            ));
+        }
+        let files = describe_files(paths)?;
+        let mut outbox = self.state.outbox.lock().expect("outbox lock");
+        outbox.purge_expired();
+        if outbox.drop_count() >= outbox::MAX_DROPS {
+            return Err(io::Error::other(
+                "terlalu banyak kiriman aktif; hapus yang lama dulu",
+            ));
+        }
+        let id = outbox.add(files, ttl);
+        Ok(outbox.info(id).expect("drop was just added"))
+    }
+
+    /// Active drops, newest first.
+    pub fn drops(&self) -> Vec<DropInfo> {
+        let mut outbox = self.state.outbox.lock().expect("outbox lock");
+        outbox.purge_expired();
+        outbox.infos()
+    }
+
+    /// Withdraws a drop. Returns `false` if there is no such drop.
+    pub fn remove_drop(&self, id: u64) -> bool {
+        self.state.outbox.lock().expect("outbox lock").remove(id)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.state.port
+    }
+
+    /// `http://<hostname>.local:<port>`, the address to put in Shortcuts.
+    pub fn shortcut_base_url(&self) -> Option<String> {
+        shortcut_base_url(&self.state)
+    }
+}
+
+/// A bound bridge, ready to [`Bridge::run`].
+pub struct Bridge {
+    listener: TcpListener,
+    state: Shared,
+    advertisement: Option<mdns::Advertisement>,
+}
+
+impl Bridge {
+    pub async fn bind(config: BridgeConfig, handler: Arc<dyn BridgeHandler>) -> io::Result<Self> {
+        let mut outbox = Outbox::default();
+        if !config.outbox.is_empty() {
+            outbox.add(describe_files(&config.outbox)?, None);
         }
 
         let listener = TcpListener::bind(config.bind_addr).await?;
@@ -278,6 +333,13 @@ impl Bridge {
     /// `http://<hostname>.local:<port>`, the address to put in Shortcuts.
     pub fn shortcut_base_url(&self) -> Option<String> {
         shortcut_base_url(&self.state)
+    }
+
+    /// Handle that stays usable while the bridge runs.
+    pub fn handle(&self) -> BridgeHandle {
+        BridgeHandle {
+            state: self.state.clone(),
+        }
     }
 
     /// Serves until the listener fails.
@@ -811,18 +873,18 @@ async fn list_outbox(
         })
         .map(str::to_string)
         .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
-    let mut files: Vec<OutboxEntry> = state
-        .outbox
-        .lock()
-        .expect("outbox lock")
-        .iter()
-        .map(|(key, item)| OutboxEntry {
-            name: item.name.clone(),
-            size: item.size,
-            url: format!("http://{host}/d/{key}/{}", percent_encode(&item.name)),
+    let mut outbox = state.outbox.lock().expect("outbox lock");
+    outbox.purge_expired();
+    // Newest drop first; within a drop, the order the files were given.
+    let files: Vec<OutboxEntry> = outbox
+        .listing()
+        .into_iter()
+        .map(|(key, file)| OutboxEntry {
+            name: file.name.clone(),
+            size: file.size,
+            url: format!("http://{host}/d/{key}/{}", percent_encode(&file.name)),
         })
         .collect();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(OutboxResponse { files }))
 }
 
@@ -835,9 +897,10 @@ async fn download(
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let (name, path) = {
-        let outbox = state.outbox.lock().expect("outbox lock");
-        let item = outbox.get(&key).ok_or(ApiError::NotFound)?;
-        (item.name.clone(), item.path.clone())
+        let mut outbox = state.outbox.lock().expect("outbox lock");
+        outbox.purge_expired();
+        let file = outbox.file(&key).ok_or(ApiError::NotFound)?;
+        (file.name.clone(), file.path.clone())
     };
     let mut file = tokio::fs::File::open(&path)
         .await
@@ -867,13 +930,23 @@ async fn download(
             return Ok(response);
         }
     };
-    // Video players ask for many ranges; announce only the start of a file.
-    if start == 0 {
+    // Only a request for the whole file counts as fetching it. Video players
+    // probe with small ranges (Safari starts with bytes=0-1) and then stream
+    // in pieces; that is a preview, not a saved copy.
+    if start == 0 && length == size {
         state.handler.on_event(BridgeEvent::DownloadStarted {
             peer,
             name: name.clone(),
             size,
         });
+        let fetched = state
+            .outbox
+            .lock()
+            .expect("outbox lock")
+            .note_download(&key);
+        if let Some(id) = fetched {
+            state.handler.on_event(BridgeEvent::DropFetched { id });
+        }
     }
     if start > 0 {
         file.seek(io::SeekFrom::Start(start))

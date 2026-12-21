@@ -15,6 +15,7 @@ Semua kode yang membaca data dari perangkat asing diuji dengan input acak. Ada d
 | `quickshare_session` | **Seluruh sesi penerima.** Fuzzer berperan sebagai ponsel lewat pipa di memori. Ia menyelesaikan handshake UKEY2 sungguhan, lalu mengirim frame terenkripsi acak: payload file/teks dengan ID & offset sembarang, `Introduction` aneh, frame tanpa enkripsi, keep-alive, pembatalan, dan peer yang diam sambil menahan koneksi | Tidak panic, tidak macet (waktu virtual), tidak ada `.qdpart` tertinggal, semua nama file tersimpan aman |
 | `file_name` | `sanitize_file_name` | Tidak kosong, ≤ 200 karakter, tanpa karakter terlarang/kontrol/bidi, tidak berakhir spasi/titik, bukan nama perangkat Windows (`CON`, `COM1`, `LPT¹`…), idempoten |
 | `ble_classify` | Klasifikasi iklan BLE | Tidak panic, hasil terurut & unik |
+| `ipc_request` | Protokol kendali daemon (`qd-ipc`): pembingkaian baris dan parser perintah | Batas 64 KB per baris dipatuhi, tidak panic, perintah yang lolos tetap sama setelah ditulis dan dibaca ulang |
 
 Bagian ini belum di-fuzz: jembatan iPhone (parser HTTP/multipart dari hyper/axum, pustaka pihak ketiga) dan `qd mdns-sniff` (parser DNS dari `simple-dns`). Keduanya kandidat berikutnya.
 

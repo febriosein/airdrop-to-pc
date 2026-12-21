@@ -16,11 +16,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prost::Message;
-use qd_security::{IncomingFile, is_potentially_dangerous, sanitize_file_name};
+use qd_security::{IncomingFile, SinkError, is_potentially_dangerous, sanitize_file_name};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc};
@@ -87,6 +88,9 @@ pub struct ReceiverConfig {
     pub advertise_ip: Option<IpAddr>,
     /// Most connections handled at the same time.
     pub max_connections: usize,
+    /// Start visible (advertised and accepting connections). Change it later
+    /// through [`ReceiverControl`].
+    pub visible: bool,
 }
 
 impl ReceiverConfig {
@@ -100,7 +104,59 @@ impl ReceiverConfig {
             advertise: true,
             advertise_ip: None,
             max_connections: 4,
+            visible: true,
         }
+    }
+}
+
+/// Switches a running receiver between visible and hidden.
+///
+/// Hidden means the mDNS advertisement is withdrawn and new connections are
+/// dropped. Transfers that are already running continue.
+#[derive(Clone)]
+pub struct ReceiverControl {
+    inner: Arc<ControlInner>,
+}
+
+struct ControlInner {
+    visible: AtomicBool,
+    advertisement: Mutex<Option<Advertisement>>,
+    endpoint: LocalEndpoint,
+    port: u16,
+    advertise: bool,
+    advertise_ip: Option<IpAddr>,
+}
+
+impl ReceiverControl {
+    pub fn is_visible(&self) -> bool {
+        self.inner.visible.load(Ordering::SeqCst)
+    }
+
+    pub fn set_visible(&self, visible: bool) -> io::Result<()> {
+        let mut advertisement = self.inner.advertisement.lock().expect("advertisement lock");
+        if !visible {
+            *advertisement = None;
+        } else if self.inner.advertise && advertisement.is_none() {
+            let started = Advertisement::start(
+                &self.inner.endpoint,
+                self.inner.port,
+                self.inner.advertise_ip,
+            )
+            .map_err(io::Error::other)?;
+            *advertisement = Some(started);
+        }
+        self.inner.visible.store(visible, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// mDNS service name and host name while advertised.
+    pub fn advertised_names(&self) -> Option<(String, String)> {
+        self.inner
+            .advertisement
+            .lock()
+            .expect("advertisement lock")
+            .as_ref()
+            .map(|ad| (ad.fullname().to_string(), ad.hostname().to_string()))
     }
 }
 
@@ -221,28 +277,32 @@ pub struct Receiver {
     listener: TcpListener,
     endpoint: LocalEndpoint,
     config: ReceiverConfig,
-    advertisement: Option<Advertisement>,
+    control: ReceiverControl,
 }
 
 impl Receiver {
-    /// Opens the TCP listener and, if enabled, starts the mDNS advertisement.
+    /// Opens the TCP listener and, if configured to start visible, starts the
+    /// mDNS advertisement.
     pub async fn bind(config: ReceiverConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let port = listener.local_addr()?.port();
         let endpoint = LocalEndpoint::new(&config.device_name, config.device_type);
-        let advertisement = if config.advertise {
-            Some(
-                Advertisement::start(&endpoint, port, config.advertise_ip)
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
+        let control = ReceiverControl {
+            inner: Arc::new(ControlInner {
+                visible: AtomicBool::new(false),
+                advertisement: Mutex::new(None),
+                endpoint: endpoint.clone(),
+                port,
+                advertise: config.advertise,
+                advertise_ip: config.advertise_ip,
+            }),
         };
+        control.set_visible(config.visible)?;
         Ok(Self {
             listener,
             endpoint,
             config,
-            advertisement,
+            control,
         })
     }
 
@@ -254,8 +314,9 @@ impl Receiver {
         &self.endpoint
     }
 
-    pub fn advertisement(&self) -> Option<&Advertisement> {
-        self.advertisement.as_ref()
+    /// Handle for changing visibility while the receiver runs.
+    pub fn control(&self) -> ReceiverControl {
+        self.control.clone()
     }
 
     /// Accepts connections until the listener fails. Each connection runs in
@@ -264,15 +325,18 @@ impl Receiver {
         let Self {
             listener,
             config,
-            advertisement,
+            control,
             ..
         } = self;
-        let _advertisement = advertisement;
         let limit = Arc::new(Semaphore::new(config.max_connections));
         let shared = Arc::new(Shared { config, handler });
 
         loop {
             let (stream, peer) = listener.accept().await?;
+            if !control.is_visible() {
+                debug!(%peer, "tersembunyi, koneksi ditolak");
+                continue;
+            }
             let Ok(permit) = limit.clone().try_acquire_owned() else {
                 warn!(%peer, "terlalu banyak koneksi, ditolak");
                 continue;
@@ -480,6 +544,15 @@ struct Session<'a> {
     remaining: usize,
 }
 
+/// Runs blocking disk work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, SessionError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| SessionError::Io(io::Error::other(e)))
+}
+
 async fn reader_task(mut rd: BoxRead, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
     loop {
         let result = read_frame(&mut rd, MAX_FRAME_LEN).await;
@@ -665,7 +738,7 @@ impl Session<'_> {
         let body = chunk.body.unwrap_or_default();
         match header.r#type() {
             PayloadType::Bytes => self.on_bytes(id, total, offset, body, last).await,
-            PayloadType::File => self.on_file_chunk(id, total, offset, &body, last).await,
+            PayloadType::File => self.on_file_chunk(id, total, offset, body, last).await,
             other => Err(protocol(format!("payload {other:?} tidak didukung"))),
         }
     }
@@ -723,13 +796,12 @@ impl Session<'_> {
         id: i64,
         total: u64,
         offset: u64,
-        body: &[u8],
+        body: Vec<u8>,
         last: bool,
     ) -> Result<Step, SessionError> {
         if self.phase != Phase::Receiving {
             return Err(protocol("file dikirim sebelum disetujui"));
         }
-        let dir = &self.shared.config.download_dir;
         let slot = self
             .files
             .get_mut(&id)
@@ -740,14 +812,22 @@ impl Session<'_> {
         if total != slot.size {
             return Err(protocol("ukuran file berbeda dari Introduction"));
         }
-        let writer = match &mut slot.writer {
-            Some(writer) => writer,
-            None => slot
-                .writer
-                .insert(IncomingFile::create(dir, &slot.name, slot.size)?),
-        };
-        writer.write_chunk(offset, body)?;
-        let written = writer.written();
+        // Disk work runs on the blocking pool, so a slow disk cannot stall
+        // other sessions on this runtime thread. On an error the writer is
+        // dropped there, which deletes the temporary file.
+        let existing = slot.writer.take();
+        let dir = self.shared.config.download_dir.clone();
+        let (name, size) = (slot.name.clone(), slot.size);
+        let (writer, written) = blocking(move || -> Result<(IncomingFile, u64), SinkError> {
+            let mut writer = match existing {
+                Some(writer) => writer,
+                None => IncomingFile::create(&dir, &name, size)?,
+            };
+            writer.write_chunk(offset, &body)?;
+            let written = writer.written();
+            Ok((writer, written))
+        })
+        .await??;
 
         if written - slot.last_reported >= PROGRESS_STEP || last {
             slot.last_reported = written;
@@ -759,11 +839,11 @@ impl Session<'_> {
             });
         }
         if !last {
+            slot.writer = Some(writer);
             return Ok(Step::Continue);
         }
 
-        let writer = slot.writer.take().expect("writer exists after first chunk");
-        let finished = writer.finish()?;
+        let finished = blocking(move || writer.finish()).await??;
         slot.done = true;
         self.remaining -= 1;
         let dangerous = finished

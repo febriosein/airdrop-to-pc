@@ -6,6 +6,8 @@ members = [
     "crates/qd-iosbridge",
     "crates/qd-ble",
     "crates/qd-direct",
+    "crates/qd-ipc",
+    "crates/qd-daemon",
     "crates/qd-fuzz",
     "apps/qd-cli",
 ]

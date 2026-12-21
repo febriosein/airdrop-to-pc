@@ -110,6 +110,11 @@ pub fn quickshare_session(data: &[u8]) {
 
 /// Runs one session and checks the invariants. Returns the names of the
 /// files left in the download folder.
+/// Runs a future on the harness runtime (virtual time).
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    RUNTIME.with(|rt| rt.block_on(future))
+}
+
 pub fn run_session(session: FuzzSession) -> Vec<String> {
     RUNTIME.with(|rt| rt.block_on(run(session)))
 }
