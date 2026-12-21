@@ -389,6 +389,8 @@ Semua kanal menerima data dari perangkat lain di jaringan atau di jangkauan radi
 
 ## 6. Roadmap & milestone
 
+> **Jadwal terbaru dan rincian Fase 1–4 ada di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md)** (21 Des 2026). Bagian ini tetap sebagai gambaran awal setiap fase.
+
 Estimasi untuk **1–2 developer**. Satu developer: tambahkan sekitar 4 minggu (Fase 5 tidak bisa paralel).
 
 ```mermaid

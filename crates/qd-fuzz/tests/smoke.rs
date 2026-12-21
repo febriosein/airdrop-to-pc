@@ -54,6 +54,33 @@ fn file_name_invariants_hold_for_random_input() {
     }
 }
 
+/// Names built from pieces that stress truncation, trimming and the
+/// reserved-name check. Uniform random bytes almost never produce a
+/// 200-character run of spaces after "CON", so this generator does.
+#[test]
+fn file_name_survives_structured_input() {
+    const PIECES: &[&str] = &[
+        "CON", "con", "NUL", "aux", "PRN", "COM1", "com9", "LPT1", "COM¹", "LPT³", "COM0", "_",
+        "a", "foto", "é", "日本", ".", "..", " ", "  ", "/", "\\", ":", "*", "?", "\"", "<", ">",
+        "|", "\u{202E}", "\u{200B}", "\u{FEFF}", "\t", "\n", "\0", ".txt", ".jpeg", ".tar.gz",
+    ];
+    let mut rng = StdRng::seed_from_u64(5);
+    for _ in 0..20_000 {
+        let mut raw = String::new();
+        for _ in 0..rng.gen_range(1..8) {
+            let piece = PIECES[rng.gen_range(0..PIECES.len())];
+            // Sometimes repeat a piece many times to cross the length limit.
+            let repeat = if rng.gen_bool(0.2) {
+                rng.gen_range(50..260)
+            } else {
+                1
+            };
+            raw.push_str(&piece.repeat(repeat));
+        }
+        qd_fuzz::file_name(raw.as_bytes());
+    }
+}
+
 #[test]
 fn file_name_regressions() {
     // Truncation must not leave a trailing space or dot (found while writing
@@ -62,6 +89,14 @@ fn file_name_regressions() {
     qd_fuzz::file_name(space_at_cut.as_bytes());
     let dot_at_cut = format!("{}.{}", "b".repeat(199), "x".repeat(40));
     qd_fuzz::file_name(dot_at_cut.as_bytes());
+    // Daily cargo-fuzz run, 20 Dec 2026: cutting and trimming exposed a
+    // reserved device name ("CON" + spaces + "zzz" became "CON").
+    for device in ["CON", "NUL", "COM1", "LPT9", "COM³"] {
+        let raw = format!("{device}{}zzz", " ".repeat(200));
+        qd_fuzz::file_name(raw.as_bytes());
+        let raw = format!("{device}{}.{}", " ".repeat(200), "e".repeat(20));
+        qd_fuzz::file_name(raw.as_bytes());
+    }
     for tricky in [
         "CON",
         "com1.txt",

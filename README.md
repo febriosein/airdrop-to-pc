@@ -3,7 +3,7 @@
 [![CI](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml/badge.svg)](https://github.com/febriosein/airdrop-to-pc/actions/workflows/ci.yml)
 
 Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
-Rencana lengkap ada di [PLAN.md](PLAN.md).
+Rencana lengkap ada di [PLAN.md](PLAN.md), langkah berikutnya dan jadwal terbaru di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md).
 
 > Status: **Fase 0 (spike kelayakan).** Kode di repo ini adalah prototipe, belum produk.
 

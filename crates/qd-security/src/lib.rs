@@ -97,30 +97,39 @@ fn is_forbidden_char(c: char) -> bool {
 pub fn sanitize_file_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = last.chars().filter(|c| !is_forbidden_char(*c)).collect();
-    let mut name = cleaned
-        .trim_start_matches(' ')
-        .trim_end_matches(['.', ' '])
-        .to_string();
+    let name = fit_length(cleaned.trim_start_matches(' '));
 
-    if name.is_empty() {
-        name = "file".to_string();
-    }
-
-    let stem = name.split('.').next().unwrap_or_default().trim_end();
-    if is_reserved_name(stem) {
-        name.insert(0, '_');
-    }
-
-    // Cutting to length can expose a trailing space or dot again, which
-    // Windows would silently strip (the saved name would then differ from
-    // the one we checked).
-    let truncated = truncate_preserving_extension(&name, MAX_NAME_CHARS);
-    let trimmed = truncated.trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() {
-        "file".to_string()
+    // The reserved-name check must run on the final shape: cutting to length
+    // and trimming can turn a harmless name into a reserved one, e.g.
+    // "CON" + 197 spaces + "zzz" is cut to "CON" + spaces and trimmed to
+    // "CON". The `_` prefix cannot be removed by fitting again, and a stem
+    // starting with `_` is never reserved, so one more pass is enough.
+    if is_reserved_name(stem_of(&name)) {
+        fit_length(&format!("_{name}"))
     } else {
-        trimmed.to_string()
+        name
     }
+}
+
+/// Cuts `name` to [`MAX_NAME_CHARS`] and strips trailing dots and spaces,
+/// before and after cutting: Windows silently drops them, so the saved name
+/// would otherwise differ from the one that was checked. Never empty.
+fn fit_length(name: &str) -> String {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "file".to_string();
+    }
+    let truncated = truncate_preserving_extension(trimmed, MAX_NAME_CHARS);
+    match truncated.trim_end_matches(['.', ' ']) {
+        "" => "file".to_string(),
+        fitted => fitted.to_string(),
+    }
+}
+
+/// The part Windows compares against device names: up to the first dot,
+/// without trailing spaces (`CON .txt` is the device `CON`).
+fn stem_of(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default().trim_end()
 }
 
 /// Device names Windows reserves, with or without an extension.
@@ -428,6 +437,41 @@ mod tests {
         let out = sanitize_file_name(&long);
         assert_eq!(out.chars().count(), MAX_NAME_CHARS);
         assert!(out.ends_with(".jpeg"));
+    }
+
+    // Found by the daily cargo-fuzz run (20 Dec 2026): truncation followed by
+    // trimming used to turn these into the bare device name.
+    #[test]
+    fn truncation_cannot_produce_reserved_name() {
+        for device in ["CON", "nul", "COM1", "LPT9", "COM¹", "aux"] {
+            let raw = format!("{device}{}zzz", " ".repeat(MAX_NAME_CHARS));
+            assert_eq!(sanitize_file_name(&raw), format!("_{device}"), "{raw:?}");
+
+            // Same with an extension longer than 16 characters, which is cut
+            // instead of kept.
+            let raw = format!("{device}{}.{}", " ".repeat(MAX_NAME_CHARS), "e".repeat(20));
+            assert_eq!(sanitize_file_name(&raw), format!("_{device}"), "{raw:?}");
+        }
+        // A reserved stem with a long extension stays within the limit.
+        let raw = format!("CON.{}", "x".repeat(MAX_NAME_CHARS));
+        let out = sanitize_file_name(&raw);
+        assert!(out.starts_with("_CON."), "{out:?}");
+        assert_eq!(out.chars().count(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn sanitizing_is_idempotent() {
+        let samples = [
+            format!("CON{}zzz", " ".repeat(300)),
+            format!("CON.{}", "x".repeat(300)),
+            format!("{}.{}", ".".repeat(250), "y".repeat(20)),
+            format!("{} tail", "a".repeat(199)),
+            "  .gitignore. ".to_string(),
+        ];
+        for raw in samples {
+            let once = sanitize_file_name(&raw);
+            assert_eq!(sanitize_file_name(&once), once, "{raw:?}");
+        }
     }
 
     #[test]
