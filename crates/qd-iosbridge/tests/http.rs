@@ -424,3 +424,168 @@ async fn drops_can_be_added_and_removed_while_running() {
             .is_err()
     );
 }
+
+/// A bridge without a shared token: phones pair one by one.
+async fn start_paired_bridge(
+    dir: &std::path::Path,
+) -> (String, qd_iosbridge::BridgeHandle, Arc<Recorder>) {
+    let mut config =
+        BridgeConfig::with_devices("PC Uji", dir.join("masuk"), dir.join("devices.json"));
+    config.bind_addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    config.hostname = None;
+    let recorder = Arc::new(Recorder {
+        accept: true,
+        events: Mutex::new(Vec::new()),
+    });
+    let bridge = Bridge::bind(config, recorder.clone()).await.unwrap();
+    let base = format!("http://{}", bridge.local_addr().unwrap());
+    let handle = bridge.handle();
+    tokio::spawn(bridge.run());
+    (base, handle, recorder)
+}
+
+async fn pair(client: &reqwest::Client, base: &str, code: &str, name: &str) -> reqwest::Response {
+    client
+        .post(format!("{base}/api/v2/pair"))
+        .json(&serde_json::json!({ "code": code, "name": name }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn phones_pair_with_a_one_time_code_and_get_their_own_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, handle, recorder) = start_paired_bridge(dir.path()).await;
+    let client = reqwest::Client::new();
+    let info = |token: String| {
+        let request = client.get(format!("{base}/api/v1/info")).bearer_auth(token);
+        async move { request.send().await.unwrap() }
+    };
+
+    // Nothing pairs before a code is offered, and there is no shared token.
+    assert!(handle.supports_pairing());
+    assert_eq!(
+        pair(&client, &base, "apa-saja", "iPhone").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        info(TOKEN.to_string()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(info(String::new()).await.status(), StatusCode::UNAUTHORIZED);
+
+    let code = handle
+        .start_pairing(std::time::Duration::from_secs(300))
+        .unwrap();
+    assert!(handle.pairing_time_left().is_some());
+    let res = pair(&client, &base, &code, "iPhone Andi").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["device_name"], "iPhone Andi");
+    assert_eq!(body["pc_name"], "PC Uji");
+    let first_token = body["token"].as_str().unwrap().to_string();
+    let first_id = body["device_id"].as_u64().unwrap();
+
+    // The code is used up, and it is not a token itself.
+    assert_eq!(
+        pair(&client, &base, &code, "lain").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(info(code.clone()).await.status(), StatusCode::UNAUTHORIZED);
+    assert!(handle.pairing_time_left().is_none());
+
+    // The device's token works and identifies it.
+    let res = info(first_token.clone()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["device_id"], first_id);
+    let upload = client
+        .put(format!("{base}/api/v1/upload/a.txt"))
+        .bearer_auth(&first_token)
+        .body("isi")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::OK);
+
+    // A second phone gets a different token.
+    let code = handle
+        .start_pairing(std::time::Duration::from_secs(300))
+        .unwrap();
+    let body: Value = pair(&client, &base, &code, "iPad")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let second_token = body["token"].as_str().unwrap().to_string();
+    assert_ne!(second_token, first_token);
+    let names: Vec<String> = handle.devices().into_iter().map(|d| d.name).collect();
+    assert_eq!(names, vec!["iPhone Andi", "iPad"]);
+
+    // Revoking one phone leaves the other working.
+    assert_eq!(
+        handle.revoke_device(first_id).unwrap().unwrap().name,
+        "iPhone Andi"
+    );
+    assert_eq!(info(first_token).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(info(second_token).await.status(), StatusCode::OK);
+    assert!(handle.revoke_device(first_id).unwrap().is_none());
+
+    let paired = recorder
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, BridgeEvent::DevicePaired { .. }))
+        .count();
+    assert_eq!(paired, 2);
+    // Tokens never reach the device file.
+    let stored = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+    assert!(stored.contains("iPad") && !stored.contains("iPhone Andi"));
+    assert!(!stored.contains(body["token"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn guessing_pairing_codes_locks_the_address_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, handle, _recorder) = start_paired_bridge(dir.path()).await;
+    let client = reqwest::Client::new();
+    let code = handle
+        .start_pairing(std::time::Duration::from_secs(300))
+        .unwrap();
+    for i in 0..10 {
+        let res = pair(&client, &base, &format!("tebakan-{i}"), "x").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    // Even the right code is refused during the lockout, and stays unused.
+    let res = pair(&client, &base, &code, "x").await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(handle.devices().is_empty());
+    assert!(handle.pairing_time_left().is_some());
+}
+
+#[tokio::test]
+async fn shared_token_bridges_do_not_offer_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), |_| {}, true).await;
+    let res = h
+        .client
+        .post(h.url("/api/v2/pair"))
+        .json(&serde_json::json!({ "code": "x", "name": "y" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // The shared token keeps working, and reports no device id.
+    let info: Value = h
+        .client
+        .get(h.url("/api/v1/info"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(info["device_id"].is_null());
+}

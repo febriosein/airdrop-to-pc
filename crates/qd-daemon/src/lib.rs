@@ -11,13 +11,15 @@ mod server;
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use qd_iosbridge::{Bridge, BridgeConfig, BridgeEvent, BridgeHandle, BridgeHandler, UploadRequest};
 use qd_ipc::{
-    ActivityEntry, Channel, DropItemSummary, DropSummary, ErrorBody, ErrorCode, IphoneStatus,
-    PROTOCOL_VERSION, PairInfo, PendingItem, QuickShareStatus, Status, VisibilityMode,
+    ActivityEntry, Channel, DeviceSummary, DropItemSummary, DropSummary, ErrorBody, ErrorCode,
+    IphoneStatus, PROTOCOL_VERSION, PairInfo, PendingItem, QuickShareStatus, Status,
+    VisibilityMode,
 };
 use qd_quickshare::{
     Receiver, ReceiverConfig, ReceiverControl, ReceiverEvent, ReceiverHandler, TextKind,
@@ -33,6 +35,8 @@ use hub::{Details, Hub};
 
 /// How long "ten minutes" visibility lasts.
 pub const VISIBLE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// How long a pairing QR code stays valid.
+pub const PAIRING_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// How long a drop stays available when the client gives no lifetime.
 pub const DEFAULT_DROP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest text kept in an activity message.
@@ -41,8 +45,8 @@ const MAX_TEXT_IN_LOG: usize = 4000;
 /// What a daemon needs to start.
 pub struct StartOptions {
     pub config: DaemonConfig,
-    /// Token phones use on the iPhone bridge.
-    pub bridge_token: String,
+    /// File that keeps the paired phones.
+    pub devices_path: PathBuf,
     /// Secret control clients must present.
     pub secret: String,
     /// Length of the "ten minutes" visibility window (shorter in tests).
@@ -50,10 +54,10 @@ pub struct StartOptions {
 }
 
 impl StartOptions {
-    pub fn new(config: DaemonConfig, bridge_token: String, secret: String) -> Self {
+    pub fn new(config: DaemonConfig, devices_path: PathBuf, secret: String) -> Self {
         Self {
             config,
-            bridge_token,
+            devices_path,
             secret,
             visible_window: VISIBLE_WINDOW,
         }
@@ -71,7 +75,7 @@ pub(crate) struct State {
     started: Instant,
     config: DaemonConfig,
     secret: String,
-    bridge_token: String,
+
     visible_window: Duration,
     hub: Arc<Hub>,
     bridge: BridgeHandle,
@@ -93,17 +97,17 @@ impl Daemon {
     pub async fn start(options: StartOptions) -> io::Result<Self> {
         let StartOptions {
             config,
-            bridge_token,
+            devices_path,
             secret,
             visible_window,
         } = options;
         let hub = Hub::new();
         let mut tasks = Vec::new();
 
-        let mut bridge_config = BridgeConfig::new(
+        let mut bridge_config = BridgeConfig::with_devices(
             config.device_name.clone(),
             config.download_dir.clone(),
-            bridge_token.clone(),
+            devices_path,
         );
         bridge_config.bind_addr = SocketAddr::new(config.bind, config.iphone_port);
         bridge_config.confirm_uploads = config.confirm_uploads;
@@ -148,7 +152,6 @@ impl Daemon {
             started: Instant::now(),
             config,
             secret,
-            bridge_token,
             visible_window,
             hub,
             bridge: bridge_handle,
@@ -178,9 +181,9 @@ impl Daemon {
         self.state.status()
     }
 
-    /// Addresses and credential for connecting an iPhone.
-    pub fn pair_info(&self) -> PairInfo {
-        self.state.pair_info()
+    /// Opens a pairing window; see [`qd_ipc::Command::Pair`].
+    pub fn start_pairing(&self) -> Result<PairInfo, ErrorBody> {
+        self.state.start_pairing()
     }
 
     /// Everything that happens from now on.
@@ -269,6 +272,8 @@ impl State {
             },
             pending_requests: self.hub.pending_count(),
             active_drops: self.bridge.drops().len(),
+            paired_devices: self.bridge.devices().len(),
+            pairing_seconds_left: self.bridge.pairing_time_left().map(|left| left.as_secs()),
         }
     }
 
@@ -288,19 +293,50 @@ impl State {
         }
     }
 
-    fn pair_info(&self) -> PairInfo {
-        PairInfo {
-            page_urls: self
-                .ip_urls()
-                .into_iter()
-                .map(|url| format!("{url}/#t={}", self.bridge_token))
-                .collect(),
-            shortcut_url: self
-                .bridge
-                .shortcut_base_url()
-                .map(|url| format!("{url}/api/v1/upload")),
-            authorization: format!("Bearer {}", self.bridge_token),
+    /// Opens a pairing window and returns the addresses to show as QR codes.
+    /// A new window replaces any open one, so an older QR stops working.
+    fn start_pairing(&self) -> Result<PairInfo, ErrorBody> {
+        let Some(code) = self.bridge.start_pairing(PAIRING_WINDOW) else {
+            return Err(error(ErrorCode::Unavailable, "pairing tidak tersedia"));
+        };
+        let page_urls: Vec<String> = self
+            .ip_urls()
+            .into_iter()
+            .map(|url| format!("{url}/#c={code}"))
+            .collect();
+        if page_urls.is_empty() {
+            self.bridge.cancel_pairing();
+            return Err(error(
+                ErrorCode::Unavailable,
+                "PC tidak punya alamat LAN; sambungkan ke Wi-Fi dulu",
+            ));
         }
+        self.hub.emit(
+            Channel::Iphone,
+            "pairing-started",
+            format!(
+                "menunggu iPhone memindai QR ({} menit)",
+                PAIRING_WINDOW.as_secs() / 60
+            ),
+            Details::default(),
+        );
+        Ok(PairInfo {
+            page_urls,
+            expires_in_seconds: PAIRING_WINDOW.as_secs(),
+        })
+    }
+
+    fn devices(&self) -> Vec<DeviceSummary> {
+        self.bridge
+            .devices()
+            .into_iter()
+            .map(|device| DeviceSummary {
+                id: device.id,
+                name: device.name,
+                created_unix: device.created_unix,
+                last_seen_unix: device.last_seen_unix,
+            })
+            .collect()
     }
 
     fn quick_share_status(&self) -> Option<QuickShareStatus> {
@@ -665,7 +701,13 @@ impl BridgeHandler for IphoneEvents {
             BridgeEvent::AuthFailed { peer } => self.hub.emit(
                 channel,
                 "auth-failed",
-                "permintaan dengan token salah ditolak".to_string(),
+                "permintaan dengan token atau kode pairing yang salah ditolak".to_string(),
+                peer_details(peer),
+            ),
+            BridgeEvent::DevicePaired { peer, id, name } => self.hub.emit(
+                channel,
+                "device-paired",
+                format!("\"{name}\" terhubung sebagai perangkat #{id}"),
                 peer_details(peer),
             ),
             BridgeEvent::DropFetched { id } => self.hub.emit(

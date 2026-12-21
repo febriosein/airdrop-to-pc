@@ -158,7 +158,21 @@ where
 async fn dispatch(state: &Arc<State>, command: Command) -> Result<Value, ErrorBody> {
     match command {
         Command::Status => to_value(state.status()),
-        Command::Pair => to_value(state.pair_info()),
+        Command::Pair => to_value(state.start_pairing()?),
+        Command::PairCancel => {
+            let cancelled = state.bridge.cancel_pairing();
+            if cancelled {
+                state.hub.emit(
+                    Channel::Iphone,
+                    "pairing-cancelled",
+                    "QR pairing dibatalkan".to_string(),
+                    Details::default(),
+                );
+            }
+            Ok(json!({ "cancelled": cancelled }))
+        }
+        Command::Devices => to_value(state.devices()),
+        Command::DeviceRevoke { device } => revoke(state, device).await,
         Command::Activity { limit } => {
             let limit = limit.map_or(DEFAULT_ACTIVITY, |n| (n as usize).min(MAX_ACTIVITY));
             to_value(state.hub.recent(limit))
@@ -192,6 +206,34 @@ async fn dispatch(state: &Arc<State>, command: Command) -> Result<Value, ErrorBo
             "perintah tidak berlaku di sini",
         )),
     }
+}
+
+/// Un-pairs a phone. Its token stops working at once.
+async fn revoke(state: &Arc<State>, device: u64) -> Result<Value, ErrorBody> {
+    let bridge = state.bridge.clone();
+    // Revoking rewrites the device file.
+    let revoked = tokio::task::spawn_blocking(move || bridge.revoke_device(device))
+        .await
+        .map_err(|e| error(ErrorCode::Failed, e.to_string()))?
+        .map_err(|e| {
+            error(
+                ErrorCode::Failed,
+                format!("gagal menyimpan daftar perangkat: {e}"),
+            )
+        })?;
+    let Some(info) = revoked else {
+        return Err(error(
+            ErrorCode::NotFound,
+            format!("tidak ada perangkat #{device}"),
+        ));
+    };
+    state.hub.emit(
+        Channel::Iphone,
+        "device-revoked",
+        format!("perangkat #{device} (\"{}\") dicabut", info.name),
+        Details::default(),
+    );
+    Ok(json!({}))
 }
 
 fn decide(state: &State, request: u64, accept: bool) -> Result<Value, ErrorBody> {

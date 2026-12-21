@@ -14,6 +14,7 @@
 //! With [`BridgeConfig::lab`] set, experimental `/lab` routes are added for
 //! the iOS spikes in docs/rencana-ios.md §16. They are not part of the API.
 
+mod devices;
 mod lab;
 pub mod mdns;
 mod outbox;
@@ -46,6 +47,8 @@ use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
 use tracing::warn;
 
+pub use devices::{DeviceInfo, MAX_DEVICES};
+use devices::{DeviceStore, RedeemError};
 pub use mdns::hostname_for;
 use outbox::Outbox;
 pub use outbox::{DropInfo, DropItem};
@@ -61,6 +64,8 @@ const WRITE_BATCH: usize = 1024 * 1024;
 /// Failed logins from one IP before it is locked out.
 const AUTH_FAILURE_LIMIT: u32 = 10;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(5 * 60);
+/// How often "last seen" times of paired devices are written to disk.
+const DEVICE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -102,8 +107,12 @@ pub fn lan_ipv4_addrs() -> Vec<Ipv4Addr> {
 pub struct BridgeConfig {
     pub device_name: String,
     pub download_dir: PathBuf,
-    /// Pairing token every request must carry.
-    pub token: String,
+    /// One token shared by every phone (`qd bridge`, spikes and the lab).
+    /// `None` when phones are paired one by one through `devices`.
+    pub token: Option<String>,
+    /// File of paired devices. Enables per-device pairing
+    /// (`POST /api/v2/pair`) and revocation.
+    pub devices: Option<PathBuf>,
     pub bind_addr: SocketAddr,
     /// mDNS host name without `.local` (see [`hostname_for`]); `None` disables mDNS.
     pub hostname: Option<String>,
@@ -118,6 +127,7 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
+    /// A bridge where every phone uses the same `token`.
     pub fn new(
         device_name: impl Into<String>,
         download_dir: impl Into<PathBuf>,
@@ -128,12 +138,26 @@ impl BridgeConfig {
             hostname: Some(hostname_for(&device_name)),
             device_name,
             download_dir: download_dir.into(),
-            token: token.into(),
+            token: Some(token.into()),
+            devices: None,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
             confirm_uploads: false,
             outbox: Vec::new(),
             lab: None,
         }
+    }
+
+    /// A bridge where each phone is paired on its own and gets its own
+    /// token, kept in the file `devices`. There is no shared token.
+    pub fn with_devices(
+        device_name: impl Into<String>,
+        download_dir: impl Into<PathBuf>,
+        devices: impl Into<PathBuf>,
+    ) -> Self {
+        let mut config = Self::new(device_name, download_dir, String::new());
+        config.token = None;
+        config.devices = Some(devices.into());
+        config
     }
 }
 
@@ -173,6 +197,12 @@ pub enum BridgeEvent {
     AuthFailed {
         peer: SocketAddr,
     },
+    /// A phone exchanged a pairing code for its own token.
+    DevicePaired {
+        peer: SocketAddr,
+        id: u64,
+        name: String,
+    },
     /// Every file of a drop has been downloaded in full at least once.
     DropFetched {
         id: u64,
@@ -208,6 +238,8 @@ struct AppState {
     handler: Arc<dyn BridgeHandler>,
     /// Files the phone may download.
     outbox: Mutex<Outbox>,
+    /// Paired devices, when per-device pairing is on.
+    devices: Option<DeviceStore>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     port: u16,
     lab: Option<lab::LabState>,
@@ -285,6 +317,52 @@ impl BridgeHandle {
     pub fn shortcut_base_url(&self) -> Option<String> {
         shortcut_base_url(&self.state)
     }
+
+    /// Whether this bridge pairs phones one by one.
+    pub fn supports_pairing(&self) -> bool {
+        self.state.devices.is_some()
+    }
+
+    /// Starts accepting a new one-time pairing code for `ttl` (replacing any
+    /// earlier one) and returns it. `None` if the bridge uses a shared token.
+    pub fn start_pairing(&self, ttl: Duration) -> Option<String> {
+        self.state
+            .devices
+            .as_ref()
+            .map(|devices| devices.start_pairing(ttl))
+    }
+
+    /// Stops accepting the current pairing code. Returns whether one was
+    /// active.
+    pub fn cancel_pairing(&self) -> bool {
+        self.state
+            .devices
+            .as_ref()
+            .is_some_and(DeviceStore::cancel_pairing)
+    }
+
+    /// Time left on the current pairing code.
+    pub fn pairing_time_left(&self) -> Option<Duration> {
+        self.state.devices.as_ref()?.pairing_time_left()
+    }
+
+    /// Paired devices, oldest first.
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.state
+            .devices
+            .as_ref()
+            .map(DeviceStore::list)
+            .unwrap_or_default()
+    }
+
+    /// Un-pairs a device; its token stops working at once. `Ok(None)` if
+    /// there is no such device.
+    pub fn revoke_device(&self, id: u64) -> io::Result<Option<DeviceInfo>> {
+        match &self.state.devices {
+            Some(devices) => devices.revoke(id),
+            None => Ok(None),
+        }
+    }
 }
 
 /// A bound bridge, ready to [`Bridge::run`].
@@ -311,10 +389,15 @@ impl Bridge {
             None => None,
         };
         let lab = config.lab.clone().map(lab::LabState::new);
+        let devices = match &config.devices {
+            Some(path) => Some(DeviceStore::load(path)?),
+            None => None,
+        };
         let state = Arc::new(AppState {
             config,
             handler,
             outbox: Mutex::new(outbox),
+            devices,
             auth_failures: Mutex::new(HashMap::new()),
             port,
             lab,
@@ -345,11 +428,33 @@ impl Bridge {
     /// Serves until the listener fails.
     pub async fn run(self) -> io::Result<()> {
         let _advertisement = self.advertisement;
-        axum::serve(
+        // Writes "last seen" times of paired devices now and then.
+        let flusher = self.state.devices.is_some().then(|| {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(DEVICE_FLUSH_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    let state = state.clone();
+                    let flushed = tokio::task::spawn_blocking(move || {
+                        state.devices.as_ref().map(DeviceStore::flush)
+                    })
+                    .await;
+                    if let Ok(Some(Err(e))) = flushed {
+                        warn!("gagal menyimpan daftar perangkat: {e}");
+                    }
+                }
+            })
+        });
+        let served = axum::serve(
             self.listener,
             router(self.state).into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .await
+        .await;
+        if let Some(flusher) = flusher {
+            flusher.abort();
+        }
+        served
     }
 }
 
@@ -367,6 +472,10 @@ fn router(state: Shared) -> Router {
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/api/v1/info", get(info))
+        .route(
+            "/api/v2/pair",
+            post(pair).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/upload",
             post(upload_multipart).layer(DefaultBodyLimit::max(MAX_UPLOAD as usize)),
@@ -454,37 +563,117 @@ fn join_error(e: tokio::task::JoinError) -> ApiError {
 
 // ---- auth ---------------------------------------------------------------
 
-fn authorize(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> Result<(), ApiError> {
+/// Who an authorized request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// Holder of the shared token.
+    Shared,
+    /// A paired device, by id.
+    Device(u64),
+}
+
+/// Refuses callers from an address with too many recent failures.
+fn check_lockout(state: &AppState, peer: SocketAddr) -> Result<(), ApiError> {
+    let ip = peer.ip();
+    let mut failures = state.auth_failures.lock().expect("auth lock");
+    if let Some((count, since)) = failures.get(&ip).copied() {
+        if since.elapsed() >= AUTH_LOCKOUT {
+            failures.remove(&ip);
+        } else if count >= AUTH_FAILURE_LIMIT {
+            return Err(ApiError::TooManyAttempts);
+        }
+    }
+    Ok(())
+}
+
+/// Counts a wrong token or pairing code against the caller's address.
+fn record_failure(state: &AppState, peer: SocketAddr) {
     let ip = peer.ip();
     {
         let mut failures = state.auth_failures.lock().expect("auth lock");
-        if let Some((count, since)) = failures.get(&ip).copied() {
-            if since.elapsed() >= AUTH_LOCKOUT {
-                failures.remove(&ip);
-            } else if count >= AUTH_FAILURE_LIMIT {
-                return Err(ApiError::TooManyAttempts);
-            }
+        let entry = failures.entry(ip).or_insert((0, Instant::now()));
+        entry.0 += 1;
+        if entry.0 == AUTH_FAILURE_LIMIT {
+            warn!(%ip, "terlalu banyak percobaan salah, IP dikunci 5 menit");
         }
     }
+    state.handler.on_event(BridgeEvent::AuthFailed { peer });
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> Result<Caller, ApiError> {
+    check_lockout(state, peer)?;
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .unwrap_or_default();
-    if bool::from(provided.as_bytes().ct_eq(state.config.token.as_bytes())) {
-        return Ok(());
-    }
-    {
-        let mut failures = state.auth_failures.lock().expect("auth lock");
-        let entry = failures.entry(ip).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        if entry.0 == AUTH_FAILURE_LIMIT {
-            warn!(%ip, "terlalu banyak token salah, IP dikunci 5 menit");
+    if let Some(shared) = &state.config.token {
+        if bool::from(provided.as_bytes().ct_eq(shared.as_bytes())) {
+            return Ok(Caller::Shared);
         }
     }
-    state.handler.on_event(BridgeEvent::AuthFailed { peer });
+    if let Some(device) = state
+        .devices
+        .as_ref()
+        .and_then(|devices| devices.authenticate(provided))
+    {
+        return Ok(Caller::Device(device.id));
+    }
+    record_failure(state, peer);
     Err(ApiError::Unauthorized)
+}
+
+#[derive(serde::Deserialize)]
+struct PairRequest {
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /api/v2/pair`: exchanges the one-time code from the QR for this
+/// device's own token. Takes no other credential.
+async fn pair(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(request): Json<PairRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.devices.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    check_lockout(&state, peer)?;
+    let task_state = state.clone();
+    // Redeeming writes the device file.
+    let redeemed = tokio::task::spawn_blocking(move || {
+        task_state
+            .devices
+            .as_ref()
+            .map(|devices| devices.redeem(&request.code, &request.name))
+    })
+    .await
+    .map_err(join_error)?;
+    match redeemed {
+        Some(Ok((device, token))) => {
+            state.handler.on_event(BridgeEvent::DevicePaired {
+                peer,
+                id: device.id,
+                name: device.name.clone(),
+            });
+            Ok(Json(serde_json::json!({
+                "device_id": device.id,
+                "device_name": device.name,
+                "token": token,
+                "pc_name": state.config.device_name,
+            })))
+        }
+        Some(Err(RedeemError::Full)) => Err(ApiError::BadRequest(format!(
+            "sudah ada {MAX_DEVICES} perangkat terhubung; cabut salah satu di PC"
+        ))),
+        Some(Err(RedeemError::Invalid)) | None => {
+            record_failure(&state, peer);
+            Err(ApiError::Unauthorized)
+        }
+    }
 }
 
 async fn confirm(state: &AppState, request: UploadRequest) -> Result<(), ApiError> {
@@ -539,6 +728,8 @@ struct InfoResponse {
     shortcut_url: Option<String>,
     ip_urls: Vec<String>,
     confirm_uploads: bool,
+    /// The caller's device id, when it is a paired device.
+    device_id: Option<u64>,
 }
 
 async fn info(
@@ -546,7 +737,7 @@ async fn info(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<InfoResponse>, ApiError> {
-    authorize(&state, &headers, peer)?;
+    let caller = authorize(&state, &headers, peer)?;
     Ok(Json(InfoResponse {
         name: state.config.device_name.clone(),
         shortcut_url: shortcut_base_url(&state),
@@ -555,6 +746,10 @@ async fn info(
             .map(|ip| format!("http://{ip}:{}", state.port))
             .collect(),
         confirm_uploads: state.config.confirm_uploads,
+        device_id: match caller {
+            Caller::Device(id) => Some(id),
+            Caller::Shared => None,
+        },
     }))
 }
 

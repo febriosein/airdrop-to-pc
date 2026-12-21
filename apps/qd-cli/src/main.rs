@@ -56,9 +56,12 @@ enum Command {
     /// Status daemon yang sedang berjalan
     #[cfg(windows)]
     Status,
-    /// Tampilkan QR untuk menghubungkan iPhone ke daemon
+    /// Tampilkan QR sekali pakai untuk menghubungkan iPhone ke daemon
     #[cfg(windows)]
     Pair,
+    /// Daftar iPhone yang terhubung, atau cabut salah satunya
+    #[cfg(windows)]
+    Devices(daemon::DevicesArgs),
     /// Tawarkan file ke iPhone (PC → iPhone)
     #[cfg(windows)]
     Push(daemon::PushArgs),
@@ -186,6 +189,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Status => daemon::status().await,
         #[cfg(windows)]
         Command::Pair => daemon::pair().await,
+        #[cfg(windows)]
+        Command::Devices(args) => daemon::devices(args).await,
         #[cfg(windows)]
         Command::Push(args) => daemon::push(args).await,
         #[cfg(windows)]

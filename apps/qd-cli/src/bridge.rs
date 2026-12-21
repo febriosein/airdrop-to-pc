@@ -193,7 +193,9 @@ impl BridgeHandler for CliBridgeHandler {
                 println!("[{peer}] mengunduh {name} ({})", human_size(size))
             }
             BridgeEvent::AuthFailed { peer } => {
-                println!("[{peer}] PERINGATAN: permintaan dengan token salah ditolak")
+                println!(
+                    "[{peer}] PERINGATAN: permintaan dengan token atau kode pairing yang salah ditolak"
+                )
             }
             BridgeEvent::LabReport {
                 peer,
@@ -201,6 +203,12 @@ impl BridgeHandler for CliBridgeHandler {
                 summary,
             } => println!("[{}] LAB {kind}: {summary}", peer.ip()),
             BridgeEvent::DropFetched { id } => println!("kiriman #{id} sudah diambil seluruhnya"),
+            BridgeEvent::DevicePaired { peer, id, name } => {
+                println!(
+                    "[{}] \"{name}\" terhubung sebagai perangkat #{id}",
+                    peer.ip()
+                )
+            }
         }
     }
 

@@ -31,8 +31,17 @@ pub enum Command {
         secret: String,
     },
     Status,
-    /// Addresses and credential for connecting an iPhone. Sensitive.
+    /// Starts a pairing window and returns the QR addresses for it. The
+    /// addresses hold a one-time code: whoever opens one first is paired.
     Pair,
+    /// Ends the pairing window early.
+    PairCancel,
+    /// Paired devices.
+    Devices,
+    /// Un-pairs a device; its token stops working at once.
+    DeviceRevoke {
+        device: u64,
+    },
     Activity {
         #[serde(default)]
         limit: Option<u32>,
@@ -131,6 +140,9 @@ pub struct Status {
     pub iphone: IphoneStatus,
     pub pending_requests: usize,
     pub active_drops: usize,
+    pub paired_devices: usize,
+    /// Seconds left in an open pairing window.
+    pub pairing_seconds_left: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,15 +162,20 @@ pub struct IphoneStatus {
     pub confirm_uploads: bool,
 }
 
-/// What a phone needs to connect. Contains the bridge token.
+/// An open pairing window. The addresses hold a one-time code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairInfo {
-    /// Page addresses with the token in the fragment, best first. For QR codes.
+    /// Page addresses with the code in the fragment, best first. For QR codes.
     pub page_urls: Vec<String>,
-    /// Upload address for Shortcuts.
-    pub shortcut_url: Option<String>,
-    /// Value of the `Authorization` header for Shortcuts.
-    pub authorization: String,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub id: u64,
+    pub name: String,
+    pub created_unix: u64,
+    pub last_seen_unix: u64,
 }
 
 /// One thing that happened. Also the payload of event lines.

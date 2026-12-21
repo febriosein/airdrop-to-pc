@@ -9,15 +9,14 @@ use std::time::Duration;
 
 use qd_daemon::{Daemon, DaemonConfig, StartOptions};
 use qd_ipc::{
-    ActivityEntry, Channel, Client, ClientError, Command, DropSummary, ErrorCode, PairInfo,
-    PendingRequest, QuickShareStatus, Status, VisibilityMode, read_line, write_line,
+    ActivityEntry, Channel, Client, ClientError, Command, DeviceSummary, DropSummary, ErrorCode,
+    PairInfo, PendingRequest, QuickShareStatus, Status, VisibilityMode, read_line, write_line,
 };
 use qd_quickshare::{OutgoingFile, send_to};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream};
 
 const SECRET: &str = "rahasia-kendali-untuk-test";
-const TOKEN: &str = "token-jembatan-0123456789";
 
 struct Harness {
     daemon: Arc<Daemon>,
@@ -37,7 +36,7 @@ impl Harness {
             ..DaemonConfig::default()
         };
         configure(&mut config);
-        let mut options = StartOptions::new(config, TOKEN.into(), SECRET.into());
+        let mut options = StartOptions::new(config, dir.path().join("devices.json"), SECRET.into());
         options.visible_window = window;
         Self {
             daemon: Arc::new(Daemon::start(options).await.unwrap()),
@@ -64,6 +63,22 @@ impl Harness {
 
     fn inbox(&self) -> PathBuf {
         self.dir.path().join("masuk")
+    }
+
+    /// Pairs a phone the way the web page does, and returns its token.
+    async fn pair_phone(&self, client: &mut Client<DuplexStream>, name: &str) -> String {
+        let pair: PairInfo = client.call(Command::Pair).await.unwrap();
+        let (base, code) = pair.page_urls[0].split_once("/#c=").unwrap();
+        let res = self
+            .http
+            .post(format!("{base}/api/v2/pair"))
+            .json(&json!({ "code": code, "name": name }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        body["token"].as_str().unwrap().to_string()
     }
 
     fn quick_share_addr(&self) -> SocketAddr {
@@ -176,14 +191,144 @@ async fn status_and_pairing_details() {
     assert_eq!(status.pending_requests, 0);
     assert_eq!(status.active_drops, 0);
 
+    assert_eq!(status.paired_devices, 0);
+    assert_eq!(status.pairing_seconds_left, None);
+}
+
+#[tokio::test]
+async fn phones_are_paired_listed_and_revoked() {
+    let h = Harness::start(Duration::from_secs(600), |_| {}).await;
+    let mut client = h.client().await;
+    let mut watcher = h.client().await;
+    let _: Value = watcher.call(Command::Subscribe).await.unwrap();
+    let info_status = |token: String| {
+        let request = h
+            .http
+            .get(format!("{}/api/v1/info", h.bridge()))
+            .bearer_auth(token);
+        async move { request.send().await.unwrap().status() }
+    };
+
+    // Opening a pairing window gives a one-time address.
     let pair: PairInfo = client.call(Command::Pair).await.unwrap();
-    assert_eq!(pair.page_urls, vec![format!("{}/#t={TOKEN}", h.bridge())]);
-    assert_eq!(pair.authorization, format!("Bearer {TOKEN}"));
-    // The credential in it really works on the bridge.
-    let res = h
+    assert_eq!(pair.expires_in_seconds, 300);
+    let prefix = format!("{}/#c=", h.bridge());
+    assert!(
+        pair.page_urls[0].starts_with(&prefix),
+        "{:?}",
+        pair.page_urls
+    );
+    let status: Status = client.call(Command::Status).await.unwrap();
+    assert!(status.pairing_seconds_left.is_some());
+
+    // A newer window invalidates the older QR.
+    let old_code = pair.page_urls[0][prefix.len()..].to_string();
+    let first_token = h.pair_phone(&mut client, "iPhone").await;
+    let stale = h
         .http
-        .get(format!("{}/api/v1/info", h.bridge()))
-        .header("Authorization", &pair.authorization)
+        .post(format!("{}/api/v2/pair", h.bridge()))
+        .json(&json!({ "code": old_code, "name": "penyusup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 401);
+
+    let second_token = h.pair_phone(&mut client, "iPad").await;
+    let devices: Vec<DeviceSummary> = client.call(Command::Devices).await.unwrap();
+    let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["iPhone", "iPad"]);
+    let status: Status = client.call(Command::Status).await.unwrap();
+    assert_eq!(status.paired_devices, 2);
+    assert_eq!(
+        status.pairing_seconds_left, None,
+        "the window closes once used"
+    );
+    assert_eq!(info_status(first_token.clone()).await, 200);
+
+    // The event stream reports each pairing.
+    let mut paired = Vec::new();
+    while paired.len() < 2 {
+        let event = watcher.next_event().await.unwrap().unwrap();
+        if event.kind == "device-paired" {
+            paired.push(event.message);
+        }
+    }
+    assert!(paired[0].contains("iPhone") && paired[1].contains("iPad"));
+
+    // Revoking one phone does not disturb the other.
+    let _: Value = client
+        .call(Command::DeviceRevoke {
+            device: devices[0].id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(info_status(first_token).await, 401);
+    assert_eq!(info_status(second_token).await, 200);
+    let again = client
+        .call::<Value>(Command::DeviceRevoke {
+            device: devices[0].id,
+        })
+        .await;
+    assert_eq!(daemon_error(again), ErrorCode::NotFound);
+
+    // A cancelled window stops accepting its code.
+    let pair: PairInfo = client.call(Command::Pair).await.unwrap();
+    let code = pair.page_urls[0][prefix.len()..].to_string();
+    let cancelled: Value = client.call(Command::PairCancel).await.unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+    let late = h
+        .http
+        .post(format!("{}/api/v2/pair", h.bridge()))
+        .json(&json!({ "code": code, "name": "terlambat" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 401);
+    let nothing: Value = client.call(Command::PairCancel).await.unwrap();
+    assert_eq!(nothing["cancelled"], false);
+}
+
+#[tokio::test]
+async fn paired_phones_survive_a_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let devices = dir.path().join("devices.json");
+    let start = || async {
+        let config = DaemonConfig {
+            device_name: "PC Uji".into(),
+            download_dir: dir.path().join("masuk"),
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            iphone_port: 0,
+            mdns: false,
+            quick_share: false,
+            ..DaemonConfig::default()
+        };
+        Daemon::start(StartOptions::new(config, devices.clone(), SECRET.into()))
+            .await
+            .unwrap()
+    };
+    let http = reqwest::Client::new();
+
+    let first = start().await;
+    let pair = first.start_pairing().unwrap();
+    let (base, code) = pair.page_urls[0].split_once("/#c=").unwrap();
+    let body: Value = http
+        .post(format!("{base}/api/v2/pair"))
+        .json(&json!({ "code": code, "name": "iPhone" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = body["token"].as_str().unwrap().to_string();
+    drop(first);
+
+    let second = start().await;
+    assert_eq!(second.status().paired_devices, 1);
+    let base = format!("http://127.0.0.1:{}", second.status().iphone.port);
+    let res = http
+        .get(format!("{base}/api/v1/info"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap();
@@ -196,6 +341,7 @@ async fn pushed_files_reach_the_phone_and_report_back() {
     let mut client = h.client().await;
     let file = h.dir.path().join("Laporan.pdf");
     std::fs::write(&file, b"%PDF isi").unwrap();
+    let token = h.pair_phone(&mut client, "iPhone").await;
 
     let pushed: DropSummary = client
         .call(Command::Push {
@@ -213,7 +359,7 @@ async fn pushed_files_reach_the_phone_and_report_back() {
     let listing: Value = h
         .http
         .get(format!("{}/api/v1/outbox", h.bridge()))
-        .bearer_auth(TOKEN)
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -244,9 +390,16 @@ async fn pushed_files_reach_the_phone_and_report_back() {
     let kinds: Vec<&str> = activity.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(
         kinds,
-        vec!["started", "drop-created", "download", "drop-fetched"]
+        vec![
+            "started",
+            "pairing-started",
+            "device-paired",
+            "drop-created",
+            "download",
+            "drop-fetched"
+        ]
     );
-    assert_eq!(activity[3].drop, Some(pushed.id));
+    assert_eq!(activity[5].drop, Some(pushed.id));
 
     // Withdrawing it kills the link.
     let _: Value = client
@@ -298,12 +451,13 @@ async fn iphone_uploads_wait_for_a_decision_when_confirmation_is_on() {
     let mut client = h.client().await;
     let mut watcher = h.client().await;
     let _: Value = watcher.call(Command::Subscribe).await.unwrap();
+    let token = h.pair_phone(&mut client, "iPhone").await;
 
     let upload = |name: &'static str| {
         let request = h
             .http
             .put(format!("{}/api/v1/upload/{name}", h.bridge()))
-            .bearer_auth(TOKEN)
+            .bearer_auth(&token)
             .body("isi foto");
         tokio::spawn(async move { request.send().await.unwrap().status() })
     };

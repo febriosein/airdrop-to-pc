@@ -1,24 +1,75 @@
 'use strict';
 
 // QuickDrop page for Safari on iPhone/iPad.
-// The pairing token arrives in the URL fragment (#t=...), which browsers never
-// send to the server. It is kept in localStorage and sent as a Bearer header.
+//
+// Credentials arrive in the URL fragment of the QR code, which browsers never
+// send to the server:
+//   #c=<code>   one-time pairing code, exchanged here for this device's own
+//               token (daemon);
+//   #t=<token>  a token shared by all phones (`qd bridge`).
+// The token is kept in localStorage and sent as a Bearer header.
 // All server-provided text is inserted with textContent (never innerHTML).
 
-(function () {
+(async function () {
   const TOKEN_KEY = 'quickdrop-token';
   const $ = (id) => document.getElementById(id);
 
+  function showError(message) {
+    $('error').textContent = message;
+    $('error').hidden = !message;
+  }
+
+  // The name the PC lists this device under; it can only tell the kind.
+  function deviceName() {
+    const agent = navigator.userAgent;
+    if (/iPad/.test(agent)) return 'iPad';
+    if (/iPhone/.test(agent)) return 'iPhone';
+    if (/Macintosh/.test(agent)) return navigator.maxTouchPoints > 1 ? 'iPad' : 'Mac';
+    if (/Android/.test(agent)) return 'Android';
+    return 'Peramban';
+  }
+
   const fragment = new URLSearchParams(location.hash.slice(1));
+  const pairingCode = fragment.get('c');
   if (fragment.get('t')) {
     localStorage.setItem(TOKEN_KEY, fragment.get('t'));
+  }
+  if (pairingCode || fragment.get('t')) {
     history.replaceState(null, '', location.pathname);
   }
   // Scanning a new QR while this page is open only changes the fragment, which
-  // does not reload the page; reload so the new token is picked up.
+  // does not reload the page; reload so the new credential is picked up.
   window.addEventListener('hashchange', () => {
-    if (new URLSearchParams(location.hash.slice(1)).get('t')) location.reload();
+    const next = new URLSearchParams(location.hash.slice(1));
+    if (next.get('t') || next.get('c')) location.reload();
   });
+
+  if (pairingCode) {
+    $('device').textContent = 'Menghubungkan perangkat ini…';
+    let problem = '';
+    try {
+      const res = await fetch('/api/v2/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pairingCode, name: deviceName() }),
+      });
+      if (res.ok) {
+        localStorage.setItem(TOKEN_KEY, (await res.json()).token);
+      } else if (res.status === 429) {
+        problem = 'Terlalu banyak percobaan. Tunggu 5 menit, lalu buat QR baru di PC.';
+      } else {
+        problem = 'QR ini sudah dipakai atau kedaluwarsa. Buat QR baru di PC.';
+      }
+    } catch (e) {
+      problem = 'PC tidak bisa dihubungi: ' + e.message;
+    }
+    // A used QR does not matter to a device that is already paired.
+    if (problem && !localStorage.getItem(TOKEN_KEY)) {
+      $('device').textContent = '';
+      showError(problem);
+      return;
+    }
+  }
 
   const token = localStorage.getItem(TOKEN_KEY);
   if (!token) {
@@ -27,11 +78,6 @@
     return;
   }
   const authHeader = 'Bearer ' + token;
-
-  function showError(message) {
-    $('error').textContent = message;
-    $('error').hidden = !message;
-  }
 
   async function api(path, options) {
     const opts = options || {};

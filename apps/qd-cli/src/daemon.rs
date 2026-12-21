@@ -6,13 +6,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use clap::ValueEnum;
-use qd_daemon::config::{bridge_token_path, load_or_create_bridge_token};
 use qd_daemon::{Daemon, DaemonConfig, StartOptions};
-use qd_ipc::paths::{config_path, new_secret, read_secret, secret_path, write_secret};
+use qd_ipc::paths::{config_path, data_dir, new_secret, read_secret, secret_path, write_secret};
 use qd_ipc::pipe::{PipeListener, connect, pipe_name};
 use qd_ipc::{
-    ActivityEntry, Client, ClientError, Command, DropSummary, PairInfo, PendingRequest,
-    QuickShareStatus, Status, VisibilityMode,
+    ActivityEntry, Client, ClientError, Command, DeviceSummary, DropSummary, PairInfo,
+    PendingRequest, QuickShareStatus, Status, VisibilityMode,
 };
 use serde_json::Value;
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -74,6 +73,13 @@ pub struct PushArgs {
     /// Simpan kiriman sampai dihapus (default: kedaluwarsa setelah 24 jam)
     #[arg(long)]
     keep: bool,
+}
+
+#[derive(clap::Args)]
+pub struct DevicesArgs {
+    /// Cabut perangkat dengan nomor ini
+    #[arg(long)]
+    revoke: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -139,6 +145,7 @@ fn print_status(status: &Status) {
     println!("  Jembatan iPhone : {address}");
     println!("  Menunggu jawaban: {} permintaan", status.pending_requests);
     println!("  Kiriman aktif   : {}", status.active_drops);
+    println!("  iPhone terhubung: {} perangkat", status.paired_devices);
 }
 
 fn print_event(event: &ActivityEntry) {
@@ -179,14 +186,13 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
         config.mdns = false;
     }
 
-    let token = load_or_create_bridge_token(&bridge_token_path(), false)
-        .context("gagal membaca atau membuat token jembatan iPhone")?;
     let secret = new_secret();
     write_secret(&secret_path(), &secret).context("gagal menulis rahasia kendali")?;
 
-    let daemon = Daemon::start(StartOptions::new(config, token, secret))
+    let devices = data_dir().join("devices.json");
+    let daemon = Daemon::start(StartOptions::new(config, devices, secret))
         .await
-        .context("daemon gagal dimulai (port jembatan iPhone sudah dipakai?)")?;
+        .context("daemon gagal dimulai (port jembatan iPhone sudah dipakai, atau daftar perangkat rusak?)")?;
 
     print_status(&daemon.status());
     println!("  Pengaturan      : {}", path.display());
@@ -255,20 +261,76 @@ pub async fn status() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `qd pair`: shows a one-time QR code and waits until a phone uses it, the
+/// code expires, or the user presses Ctrl+C (which cancels the code).
 pub async fn pair() -> anyhow::Result<()> {
-    let info: PairInfo = client().await?.call(Command::Pair).await?;
+    // Watch for the result before the window opens, so it cannot be missed.
+    let mut watcher = client().await?;
+    let _: Value = watcher.call(Command::Subscribe).await?;
+    let mut control = client().await?;
+    let info: PairInfo = control.call(Command::Pair).await?;
     let Some(page) = info.page_urls.first() else {
         bail!("PC tidak punya alamat LAN. Sambungkan ke Wi-Fi dulu.");
     };
     println!("Pindai QR ini dengan Kamera iPhone (Wi-Fi yang sama):");
     crate::print_qr(page);
     println!("Atau buka manual: {page}\n");
-    println!("Untuk Pintasan (Shortcut):");
-    if let Some(url) = &info.shortcut_url {
-        println!("  URL           : {url}");
+    println!(
+        "QR ini hanya bisa dipakai sekali dan berlaku {}. Menunggu iPhone… (Ctrl+C untuk batal)",
+        duration_label(info.expires_in_seconds)
+    );
+
+    let paired = async {
+        while let Some(event) = watcher.next_event().await? {
+            if event.kind == "device-paired" {
+                return Ok::<_, ClientError>(Some(event.message));
+            }
+        }
+        Ok(None)
+    };
+    tokio::select! {
+        result = paired => match result? {
+            Some(message) => println!("\nBerhasil: {message}."),
+            None => println!("\nDaemon berhenti sebelum ada iPhone yang terhubung."),
+        },
+        _ = tokio::time::sleep(Duration::from_secs(info.expires_in_seconds)) => {
+            println!("\nQR kedaluwarsa tanpa dipakai. Jalankan `qd pair` lagi bila perlu.");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            let _: Value = control.call(Command::PairCancel).await?;
+            println!("\nDibatalkan. QR tadi tidak berlaku lagi.");
+        }
     }
-    println!("  Authorization : {}", info.authorization);
-    println!("\nSiapa pun yang memegang QR atau nilai di atas bisa mengirim ke PC ini.");
+    Ok(())
+}
+
+pub async fn devices(args: DevicesArgs) -> anyhow::Result<()> {
+    let mut client = client().await?;
+    if let Some(id) = args.revoke {
+        let _: Value = client.call(Command::DeviceRevoke { device: id }).await?;
+        println!("Perangkat #{id} dicabut. Token-nya tidak berlaku lagi.");
+        return Ok(());
+    }
+    let devices: Vec<DeviceSummary> = client.call(Command::Devices).await?;
+    if devices.is_empty() {
+        println!("Belum ada perangkat terhubung. Hubungkan iPhone dengan: qd pair");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for device in &devices {
+        println!(
+            "#{} \"{}\" — terhubung {} lalu, terakhir terlihat {} lalu",
+            device.id,
+            device.name,
+            duration_label(now.saturating_sub(device.created_unix)),
+            duration_label(now.saturating_sub(device.last_seen_unix)),
+        );
+    }
+    if !devices.is_empty() {
+        println!("\nCabut perangkat: qd devices --revoke <nomor>");
+    }
     Ok(())
 }
 

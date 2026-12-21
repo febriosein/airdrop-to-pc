@@ -248,7 +248,9 @@ async fn credentials(State(state): State<Shared>, mut request: Request, next: Ne
     if let Some(lab) = &state.lab {
         let seen = lab.seen(request.headers(), request.uri().query());
         if (seen.cookie || seen.key) && !seen.bearer {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", state.config.token)) {
+            // Only a bridge with a shared token has something to stand in for.
+            let shared = state.config.token.as_deref().unwrap_or_default();
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {shared}")) {
                 request.headers_mut().insert(header::AUTHORIZATION, value);
             }
         }
