@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Versi | 1 (22 Desember 2026) |
-| Mencakup | Kode di repo saat ini: penerima Quick Share, jembatan iPhone, pairing, daemon dan saluran kendalinya, penanganan file, mode lab |
+| Versi | 1.1 (22 Desember 2026): unggahan yang bisa dilanjutkan, cek ruang disk, pemeriksaan `Host` |
+| Mencakup | Kode di repo saat ini: penerima Quick Share, jembatan iPhone (termasuk unggahan yang bisa dilanjutkan), pairing, daemon dan saluran kendalinya, penanganan file, mode lab |
 | Belum mencakup | Aplikasi tray, installer dan pembaruan otomatis, mode langsung (hotspot), HTTPS lokal, pengirim Quick Share. Ditambahkan saat bagian itu dibangun |
 | Status | Tinjauan sendiri. **Belum ada tinjauan pihak luar, dan belum ada alur yang diuji dengan ponsel sungguhan** |
 
@@ -62,7 +62,8 @@ Kolom "Sisa risiko" memuat hal yang **belum** tertutup.
 | P2 mengirim frame di luar urutan atau tanpa enkripsi | Setelah handshake, setiap frame wajib terenkripsi, bertanda tangan, dan bernomor urut; frame di luar urutan memutus koneksi | — |
 | P2 menahan koneksi tanpa mengirim apa pun | Diputus setelah 90 detik tanpa data masuk (ditemukan fuzzing, sudah diperbaiki) | — |
 | P2 mengirim tanpa persetujuan | Tidak ada byte ke disk sebelum pengguna menerima; permintaan tak terjawab ditolak setelah 60 detik | Pengguna bisa salah menyetujui; PIN adalah satu-satunya bukti identitas |
-| P2 mengirim lebih besar atau lain dari yang diumumkan | Ukuran dan urutan chunk dicek terhadap pengumuman | Ruang disk belum dicek sebelum menerima |
+| P2 mengirim lebih besar atau lain dari yang diumumkan | Ukuran dan urutan chunk dicek terhadap pengumuman | — |
+| P2 menawarkan kiriman yang tidak muat di disk | Ditolak sebelum pengguna ditanya, dengan menyisakan cadangan ruang kosong (default 1 GB) | Disk bisa terisi program lain selama transfer; itu berakhir sebagai transfer gagal |
 | P1 menemukan PC kapan saja | Tersembunyi secara default; mode "10 menit" berakhir sendiri | Saat terlihat, nama perangkat tersiar di jaringan |
 | P1 menyamar sebagai pengirim (di tengah) | Handshake UKEY2 + PIN yang ditampilkan di kedua layar | Pengguna yang tidak mencocokkan PIN tidak terlindungi |
 
@@ -73,9 +74,12 @@ Kolom "Sisa risiko" memuat hal yang **belum** tertutup.
 | P1 memanggil API tanpa hak | Setiap panggilan butuh token; 10 kegagalan dari satu alamat mengunci alamat itu 5 menit | Penguncian per alamat bisa dipakai untuk mengunci ponsel sah yang berbagi alamat (NAT) |
 | **P1 membaca isi file di jaringan** | — | **HTTP tanpa enkripsi.** Token, nama file, dan isi file terbaca oleh siapa pun yang bisa menyadap Wi-Fi. Mitigasi rencana: mode langsung (WPA2) dan mode aman HTTPS |
 | **P1 aktif mengubah halaman atau data** | CSP ketat membatasi apa yang bisa dijalankan halaman | Penyerang aktif di jaringan tetap bisa mengganti JavaScript halaman atau isi file |
-| P4 menyerang server lokal lewat browser | Autentikasi lewat header, bukan cookie, sehingga permintaan dari situs lain tidak membawa kredensial; tanpa CORS; `X-Frame-Options: DENY` | Header `Host` belum diperiksa (rencana di API v2) |
+| P4 menyerang server lokal lewat browser | Autentikasi lewat header, bukan cookie, sehingga permintaan dari situs lain tidak membawa kredensial; tanpa CORS; `X-Frame-Options: DENY`; header `Host` harus alamat angka atau nama PC ini (menutup *DNS rebinding*) | — |
 | P3 mengirim file berbahaya | Nama disanitasi; file ditandai sebagai unduhan internet; tipe yang bisa dieksekusi ditandai; tidak pernah dibuka otomatis | Unggahan dari ponsel terhubung diterima tanpa bertanya secara default |
-| P3 memenuhi disk | Batas 64 GB per unggahan | **Belum ada kuota per perangkat atau batas ruang kosong** |
+| P3 memenuhi disk | Batas 64 GB per file; unggahan ditolak (507) bila tidak muat setelah menyisakan cadangan ruang kosong dan ruang yang sudah dijanjikan ke unggahan lain; file yang persis sama tidak disimpan dua kali | **Belum ada kuota byte per perangkat**: ponsel terhubung tetap bisa mengisi disk sampai batas cadangan |
+| P3 menimbun unggahan setengah jadi | Paling banyak 16 per perangkat dan 64 seluruhnya; yang ditinggal 24 jam dihapus | Ruang yang dijanjikan ke unggahan terbengkalai tertahan sampai 24 jam |
+| P3 membaca atau mengganggu unggahan perangkat lain | Nomor unggahan acak 128-bit, dan hanya perangkat yang memulainya yang bisa melihat, melanjutkan, atau membatalkannya | Dengan token bersama (`qd bridge`) semua ponsel dianggap satu perangkat |
+| PC mati di tengah unggahan, atau catatan unggahan di disk rusak | Hanya byte yang sudah disinkronkan ke disk yang dipercaya; nama dari catatan disanitasi ulang; catatan yang tidak terbaca dihapus, bukan menghentikan layanan | — |
 | P1 menebak tautan unduhan | Kunci acak 128-bit per file, hanya terlihat oleh pemanggil yang terautentikasi; kiriman kedaluwarsa | Tautan itu sendiri tidak butuh token: siapa pun yang melihatnya di jaringan bisa mengunduh selama masih berlaku |
 
 ### 3.3 Pairing
@@ -118,11 +122,11 @@ Sengaja melonggarkan pengamanan untuk uji: cookie dan `?k=` di URL setara token,
 | # | Risiko | Dampak | Rencana |
 |---|---|---|---|
 | T1 | Lalu lintas iPhone tidak terenkripsi (3.2, 3.3) | Isi file dan token terbaca di Wi-Fi bersama | Peringatan dan penolakan di jaringan Public; mode langsung; mode aman HTTPS (fase I-6) |
-| T2 | Unggahan dari ponsel terhubung tanpa kuota (3.2) | Disk penuh | Kuota per perangkat dan batas ruang kosong (API v2, fase I-2) |
+| T2 | Belum ada kuota byte per perangkat (3.2). Sebagian tertutup oleh cadangan ruang kosong dan batas jumlah unggahan | Disk terisi sampai batas cadangan | Kuota per perangkat (fase I-2) |
 | T3 | Perebutan nama pipa oleh pengguna lokal lain (3.4) | Rahasia kendali bocor di PC bersama | Crate `qd-win` (fase I-1) |
 | T4 | Pairing tanpa konfirmasi di PC (3.3) | Orang yang memindai QR lebih dulu ikut terhubung | Tombol "Batalkan" pada notifikasi perangkat baru (aplikasi tray, fase I-4) |
-| T5 | Header `Host` tidak diperiksa (3.2) | Lapisan pertahanan terhadap serangan lewat browser belum lengkap | API v2 (fase I-2) |
-| T6 | Ruang disk tidak dicek sebelum menerima (3.1) | Transfer gagal di tengah jalan | Fase I-1/I-2 |
+| ~~T5~~ | ~~Header `Host` tidak diperiksa~~ | — | Selesai, lihat [ADR 0006](adr/0006-unggahan-resumable.md) |
+| ~~T6~~ | ~~Ruang disk tidak dicek sebelum menerima~~ | — | Selesai untuk Quick Share dan iPhone, lihat [ADR 0006](adr/0006-unggahan-resumable.md) |
 | T7 | Belum ada tinjauan pihak luar | Kesalahan desain tidak terlihat oleh penulisnya | Sebelum rilis publik |
 
 ## 5. Yang sengaja tidak dilindungi

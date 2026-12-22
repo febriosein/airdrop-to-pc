@@ -62,7 +62,9 @@ Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
 
 Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi secara default. Setiap iPhone mendapat tokennya sendiri dan bisa dicabut terpisah.
 
-Rancangan dan keamanannya: [ADR 0004 (daemon)](docs/adr/0004-daemon-dan-ipc.md), [ADR 0005 (pairing)](docs/adr/0005-pairing-per-perangkat.md), [threat model](docs/threat-model.md).
+Dari halaman web, file dikirim per potongan: kalau koneksi terputus (layar terkunci, Wi-Fi berpindah, PC dimulai ulang), unggahan dilanjutkan dari posisi terakhir saat halaman dibuka lagi (sudah diuji di browser desktop, belum di Safari iPhone). File yang persis sama tidak disimpan dua kali, dan kiriman yang tidak muat di disk ditolak sejak awal (`keep_free_mb` di pengaturan, default 1024).
+
+Rancangan dan keamanannya: [ADR 0004 (daemon)](docs/adr/0004-daemon-dan-ipc.md), [ADR 0005 (pairing)](docs/adr/0005-pairing-per-perangkat.md), [ADR 0006 (unggahan)](docs/adr/0006-unggahan-resumable.md), [threat model](docs/threat-model.md).
 
 ## Menerima file dari Android (tanpa daemon)
 

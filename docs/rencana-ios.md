@@ -613,6 +613,19 @@ Sama dengan Fase 1 di [rencana-berikutnya.md](rencana-berikutnya.md): daemon, IP
 | 2.7 | Pemeriksaan `Host`, format galat seragam, alias v1 | Uji kontrak v1 tetap lulus |
 | 2.8 | Target fuzz: handler HTTP jembatan | Jalan di CI |
 
+**Status I-2 (22 Des 2026, sebagian dikerjakan lebih awal):**
+
+| # | Pekerjaan | Status |
+|---|---|---|
+| 2.1 | Pairing sekali pakai + token per perangkat | ✅ Selesai ([ADR 0005](adr/0005-pairing-per-perangkat.md)) |
+| 2.2 | Unggahan resumable | ✅ Selesai ([ADR 0006](adr/0006-unggahan-resumable.md)). Uji acak (potongan acak, koneksi diputus, jembatan dimulai ulang) lulus; di browser desktop, unggahan 400 MB selamat dari jembatan yang dimatikan paksa. Belum diuji di Safari iOS |
+| 2.3 | Kiriman: daftar, *long-poll*, ack | ⚪ Belum. Kiriman masih lewat `/api/v1/outbox` |
+| 2.4 | Unduhan dengan Range + zip mengalir | 🟡 Range selesai (fase I-0). Zip belum |
+| 2.5 | Thumbnail | ⚪ Belum |
+| 2.6 | Penamaan, waktu file, duplikat, ruang disk, kuota | 🟡 Waktu file, deteksi duplikat, dan cek ruang disk (507) selesai, juga untuk Quick Share. Kuota byte per perangkat belum |
+| 2.7 | Pemeriksaan `Host`, format galat seragam, alias v1 | ✅ Selesai. `/api/v2/hello`, `/items`, `/text`, `/uploads`; `/api/v1` tetap dengan format galat lamanya. Uji kontrak yang meniru Pintasan menunggu Pintasan pertama dirilis |
+| 2.8 | Target fuzz handler HTTP | ⚪ Belum |
+
 ### I-3 — Pintasan dan web app (3 minggu, 16 Feb – 8 Mar 2027) → **MI-1**
 
 | # | Pekerjaan | Selesai bila |
