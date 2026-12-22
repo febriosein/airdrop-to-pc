@@ -248,7 +248,7 @@ Semua permintaan memakai `Authorization: Bearer <token perangkat>`, kecuali yang
 | `POST /api/v2/items` (multipart) dan `PUT /api/v2/items/{nama}` (isi mentah) | Unggahan sederhana untuk Pintasan | Header opsional `X-QD-Batch`, `X-QD-Modified`. Cek ruang disk lebih dulu (507 bila penuh) |
 | `POST /api/v2/uploads` | Mulai unggahan resumable (nama, ukuran, tipe, waktu) | Mengembalikan `id`, ukuran chunk, offset |
 | `PATCH /api/v2/uploads/{id}` | Kirim satu chunk pada `Upload-Offset` | Offset salah → 409 dengan offset yang benar |
-| `HEAD /api/v2/uploads/{id}` | Tanya offset terakhir | Untuk melanjutkan setelah terputus |
+| `HEAD` atau `GET /api/v2/uploads/{id}` | Tanya offset terakhir | Untuk melanjutkan setelah terputus. `GET` juga memuat CRC-32 dari byte yang sudah sampai, untuk mengenali file yang dipilih ulang |
 | `DELETE /api/v2/uploads/{id}` | Batalkan | File sementara dihapus |
 | `POST /api/v2/text` | Teks atau tautan | |
 | `GET`/`POST /api/v2/clipboard` | Baca/tulis clipboard PC (teks) | Butuh izin per perangkat; PC menampilkan notifikasi setiap dibaca |
@@ -342,6 +342,7 @@ Karena penyimpanan web app terpisah dari Safari (B4), ada dua kandidat. Dipilih 
 
 - **Chunk 8 MB** lewat `PATCH`, 2 file paralel. Ukuran chunk disetel dari hasil ukur.
 - **Lanjut otomatis:** saat halaman terlihat lagi (`visibilitychange`) atau jaringan kembali, tanya offset (`HEAD`) lalu lanjutkan dari sana.
+- **Halaman dimuat ulang atau dimatikan iOS:** pilihan file hilang dari browser. Daftar "Belum selesai" menampilkan sampai mana tiap file, dan unggahan lanjut dari sana setelah file yang sama dipilih sekali lagi. Yang dibandingkan isinya, bukan nama atau tanggalnya ([ADR 0006](adr/0006-unggahan-resumable.md) butir 15–17).
 - Ulangi dengan jeda bertambah (1, 2, 4, 8 detik). Setelah 5 kali gagal → tombol **Ulangi**.
 - Bila layar akan terkunci di tengah unggahan besar, tampilkan saran: "Biarkan layar menyala, atau pakai Pintasan untuk file besar."
 - Kirim `X-QD-Modified` dari `File.lastModified`.
@@ -475,6 +476,7 @@ Target awal, **dikalibrasi ulang setelah uji perangkat**:
 | Kejadian | Deteksi | Respons |
 |---|---|---|
 | Layar terkunci di tengah unggahan web | Halaman tersembunyi / permintaan gagal | Lanjut otomatis dari offset terakhir saat halaman terlihat |
+| Halaman dimuat ulang atau dimatikan iOS di tengah unggahan web | Catatan halaman + jawaban PC saat dibuka lagi | Daftar "Belum selesai"; pilih file yang sama sekali lagi, sisanya saja yang dikirim |
 | Wi-Fi berpindah atau IP PC berubah | `/hello` gagal | Coba `.local`, lalu IP lain. Web app menampilkan "Mencari PC…" |
 | `.local` tidak bisa diakses | Batas waktu 2 detik | Pakai IP tersimpan; halaman menawarkan "perbarui alamat" lewat QR |
 | PC tidur | — | PC dicegah tidur selama ada transfer atau kiriman menunggu (bisa diatur) |
@@ -618,7 +620,7 @@ Sama dengan Fase 1 di [rencana-berikutnya.md](rencana-berikutnya.md): daemon, IP
 | # | Pekerjaan | Status |
 |---|---|---|
 | 2.1 | Pairing sekali pakai + token per perangkat | ✅ Selesai ([ADR 0005](adr/0005-pairing-per-perangkat.md)) |
-| 2.2 | Unggahan resumable | ✅ Selesai ([ADR 0006](adr/0006-unggahan-resumable.md)). Uji acak (potongan acak, koneksi diputus, jembatan dimulai ulang) lulus; di browser desktop, unggahan 400 MB selamat dari jembatan yang dimatikan paksa. Belum diuji di Safari iOS |
+| 2.2 | Unggahan resumable | ✅ Selesai ([ADR 0006](adr/0006-unggahan-resumable.md)). Uji acak (potongan acak, koneksi diputus, jembatan dimulai ulang) lulus; di browser desktop, unggahan 400 MB selamat dari jembatan yang dimatikan paksa. Setelah halaman dimuat ulang, unggahan yang belum selesai tampil lagi dan lanjut dari posisi terakhir begitu file yang sama dipilih ulang. Belum diuji di Safari iOS |
 | 2.3 | Kiriman: daftar, *long-poll*, ack | ✅ Selesai ([ADR 0007](adr/0007-kiriman-v2-dan-zip.md)). `GET /api/v2/drops` dengan `wait`/`since`, `POST …/ack`, kiriman kedaluwarsa hilang dari daftar. Halaman web memperbarui daftarnya sendiri; `qd status` menunjukkan jumlah halaman yang terbuka. Ack masih per kiriman, belum per item. Belum diuji di Safari iOS |
 | 2.4 | Unduhan dengan Range + zip mengalir | ✅ Selesai. Zip tanpa kompresi, ZIP64 bila perlu, dialirkan tanpa file sementara; terbaca oleh libarchive (`tar` Windows) dan .NET, termasuk arsip 5,9 GB. Zip sendiri belum mendukung Range. Belum diuji di aplikasi File iOS |
 | 2.5 | Thumbnail | ⚪ Belum |

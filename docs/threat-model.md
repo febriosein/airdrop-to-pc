@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Versi | 1.2 (22 Desember 2026): kiriman v2 (daftar yang menunggu kabar, konfirmasi, arsip zip) |
+| Versi | 1.3 (22 Desember 2026): unggahan yang dilanjutkan dengan file yang dipilih ulang |
 | Mencakup | Kode di repo saat ini: penerima Quick Share, jembatan iPhone (termasuk unggahan yang bisa dilanjutkan dan kiriman v2), pairing, daemon dan saluran kendalinya, penanganan file, mode lab |
 | Belum mencakup | Aplikasi tray, installer dan pembaruan otomatis, mode langsung (hotspot), HTTPS lokal, pengirim Quick Share. Ditambahkan saat bagian itu dibangun |
-| Status | Tinjauan sendiri. **Belum ada tinjauan pihak luar, dan belum ada alur yang diuji dengan ponsel sungguhan** |
+| Status | Tinjauan sendiri. **Belum ada tinjauan pihak luar, dan dengan ponsel sungguhan baru dicoba membuka halaman lewat QR dan mengunduh foto** |
 
 ## 1. Yang dilindungi
 
@@ -79,6 +79,8 @@ Kolom "Sisa risiko" memuat hal yang **belum** tertutup.
 | P3 memenuhi disk | Batas 64 GB per file; unggahan ditolak (507) bila tidak muat setelah menyisakan cadangan ruang kosong dan ruang yang sudah dijanjikan ke unggahan lain; file yang persis sama tidak disimpan dua kali | **Belum ada kuota byte per perangkat**: ponsel terhubung tetap bisa mengisi disk sampai batas cadangan |
 | P3 menimbun unggahan setengah jadi | Paling banyak 16 per perangkat dan 64 seluruhnya; yang ditinggal 24 jam dihapus | Ruang yang dijanjikan ke unggahan terbengkalai tertahan sampai 24 jam |
 | P3 membaca atau mengganggu unggahan perangkat lain | Nomor unggahan acak 128-bit, dan hanya perangkat yang memulainya yang bisa melihat, melanjutkan, atau membatalkannya | Dengan token bersama (`qd bridge`) semua ponsel dianggap satu perangkat |
+| Unggahan dilanjutkan dengan file yang berbeda (salah pilih) | Bagian yang sudah ada di PC dibandingkan dengan file itu (ukuran dan CRC-32) sebelum dilanjutkan; bila berbeda, file dikirim dari awal | CRC-32 mencegah kekeliruan, bukan kesengajaan; ponsel yang terhubung memang boleh mengirim isi apa pun |
+| Nama file tertinggal di ponsel | Halaman mencatat nama dan ukuran unggahan yang belum selesai di penyimpanan browser; dihapus begitu selesai, dibatalkan, atau kedaluwarsa (24 jam, saat halaman dibuka lagi) | Terbaca oleh siapa pun yang memegang ponsel dalam keadaan terbuka |
 | PC mati di tengah unggahan, atau catatan unggahan di disk rusak | Hanya byte yang sudah disinkronkan ke disk yang dipercaya; nama dari catatan disanitasi ulang; catatan yang tidak terbaca dihapus, bukan menghentikan layanan | — |
 | P1 menebak tautan unduhan | Kunci acak 128-bit per file dan per arsip zip, hanya terlihat oleh pemanggil yang terautentikasi; kiriman kedaluwarsa | Tautan itu sendiri tidak butuh token: siapa pun yang melihatnya di jaringan bisa mengunduh selama masih berlaku |
 | P3 menahan banyak permintaan yang menunggu kabar (*long-poll*) | Paling lama 30 detik per permintaan; paling banyak 32 yang menunggu, 4 per alamat; selebihnya dijawab seketika; tempat kembali begitu ponsel memutus koneksi | Ponsel di balik satu alamat (NAT) berbagi 4 tempat. Permintaan yang dijawab seketika belum dibatasi lajunya |

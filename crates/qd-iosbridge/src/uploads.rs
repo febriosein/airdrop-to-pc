@@ -20,6 +20,11 @@
 //! missed the final answer can still learn that the file arrived. After a
 //! restart it sends the file again, and duplicate detection keeps that from
 //! making a second copy.
+//!
+//! Each answer carries the CRC-32 of the bytes received so far. A browser
+//! that reloaded its page has lost the file and must be given it again, and
+//! iOS may then present the same video under another name and date. With the
+//! CRC the page can tell by content whether it was handed the same file.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -69,7 +74,8 @@ const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(250);
 /// A chunk that sends nothing for this long is treated as disconnected.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
-const META_VERSION: u32 = 1;
+/// 2: added `crc32`.
+const META_VERSION: u32 = 2;
 
 const UPLOAD_OFFSET: &str = "upload-offset";
 const UPLOAD_LENGTH: &str = "upload-length";
@@ -95,6 +101,13 @@ fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The CRC-32 (as in zip files) of bytes whose CRC is `crc` followed by `data`.
+fn extend_crc32(crc: u32, data: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(crc);
+    hasher.update(data);
+    hasher.finalize()
+}
+
 /// The result of a finished upload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Finished {
@@ -117,6 +130,8 @@ struct Meta {
     active_unix: u64,
     /// Bytes known to be safely on disk.
     committed: u64,
+    /// CRC-32 of those bytes.
+    crc32: u32,
 }
 
 fn write_meta(path: &Path, meta: &Meta) -> io::Result<()> {
@@ -139,36 +154,54 @@ struct Session {
     finished: Option<Finished>,
     /// Bytes written since the last commit.
     pending: u64,
+    /// CRC-32 of everything up to [`Session::offset`].
+    crc32: u32,
     /// The upload was cancelled or expired while this request waited.
     gone: bool,
 }
 
 impl Session {
+    fn new(meta: Meta) -> Self {
+        Self {
+            crc32: meta.crc32,
+            meta,
+            file: None,
+            finished: None,
+            pending: 0,
+            gone: false,
+        }
+    }
+
     fn offset(&self) -> u64 {
         self.meta.committed + self.pending
     }
 
     /// Opens the part file and cuts it back to the committed length. If the
-    /// file was removed behind our back, the upload starts over.
+    /// file was removed or shortened behind our back, the upload starts over.
     fn prepare(&mut self, part: &Path) -> io::Result<()> {
         if self.file.is_some() || self.finished.is_some() {
             return Ok(());
         }
-        let mut file = match OpenOptions::new().write(true).open(part) {
-            Ok(file) => file,
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let mut file = match options.open(part) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = part.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                self.meta.committed = 0;
-                OpenOptions::new().write(true).create_new(true).open(part)?
+                options.open(part)?
             }
-            Err(e) => return Err(e),
+            opened => opened?,
         };
+        if file.metadata()?.len() < self.meta.committed {
+            self.meta.committed = 0;
+            self.meta.crc32 = 0;
+        }
         file.set_len(self.meta.committed)?;
         file.seek(SeekFrom::Start(self.meta.committed))?;
         self.file = Some(file);
         self.pending = 0;
+        self.crc32 = self.meta.crc32;
         Ok(())
     }
 
@@ -183,6 +216,7 @@ impl Session {
         match result {
             Ok(()) => {
                 self.pending += data.len() as u64;
+                self.crc32 = extend_crc32(self.crc32, data);
                 Ok(())
             }
             Err(e) => {
@@ -195,6 +229,7 @@ impl Session {
     fn rollback(&mut self) {
         self.file = None;
         self.pending = 0;
+        self.crc32 = self.meta.crc32;
     }
 
     /// Syncs what was written and records it as committed.
@@ -209,6 +244,7 @@ impl Session {
                 return Err(e);
             }
             self.meta.committed += self.pending;
+            self.meta.crc32 = self.crc32;
             self.pending = 0;
         }
         self.meta.active_unix = unix_now();
@@ -278,13 +314,7 @@ impl Upload {
             committed: AtomicU64::new(meta.committed),
             active_unix: AtomicU64::new(meta.active_unix),
             done: AtomicBool::new(false),
-            session: Arc::new(tokio::sync::Mutex::new(Session {
-                meta,
-                file: None,
-                pending: 0,
-                finished: None,
-                gone: false,
-            })),
+            session: Arc::new(tokio::sync::Mutex::new(Session::new(meta))),
         }
     }
 
@@ -524,6 +554,7 @@ impl UploadStore {
             created_unix: now,
             active_unix: now,
             committed: 0,
+            crc32: 0,
         };
         let folder = self.folder.lock().expect("folder lock");
         fs::create_dir_all(&self.dir).map_err(CreateError::Io)?;
@@ -585,22 +616,21 @@ fn offset_headers(response: &mut Response, offset: u64, size: u64, complete: boo
     }
 }
 
-fn progress_response(offset: u64, size: u64) -> Response {
-    let body = json!({ "offset": offset, "size": size, "done": false });
-    let mut response = Json(body).into_response();
-    offset_headers(&mut response, offset, size, false);
-    response
-}
-
-fn done_response(finished: &Finished) -> Response {
-    let body = json!({
-        "offset": finished.bytes,
-        "size": finished.bytes,
-        "done": true,
-        "file": finished,
+/// Where an upload stands: how many bytes the PC has, their CRC-32, and the
+/// saved file once it is complete.
+fn state_response(session: &Session) -> Response {
+    let (offset, size) = (session.offset(), session.meta.size);
+    let mut body = json!({
+        "offset": offset,
+        "size": size,
+        "crc32": session.crc32,
+        "done": session.finished.is_some(),
     });
+    if let Some(finished) = &session.finished {
+        body["file"] = json!(finished);
+    }
     let mut response = Json(body).into_response();
-    offset_headers(&mut response, finished.bytes, finished.bytes, true);
+    offset_headers(&mut response, offset, size, session.finished.is_some());
     response
 }
 
@@ -680,9 +710,9 @@ async fn with_session<T: Send + 'static>(
     .map_err(join_error)
 }
 
-/// `HEAD` (or `GET`) `/api/v2/uploads/{id}`: how many bytes the PC has.
-/// Stops a request that is still writing to this upload first, so the
-/// answer is final.
+/// `HEAD` (or `GET`) `/api/v2/uploads/{id}`: how many bytes the PC has and,
+/// in the body, their CRC-32. Stops a request that is still writing to this
+/// upload first, so the answer is final.
 async fn status(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -692,14 +722,11 @@ async fn status(
     let caller = authorize(&state, &headers, peer)?;
     let upload = find(&state, &id, caller)?;
     let (_, session) = upload.take_over().await?;
-    if let Some(finished) = &session.finished {
-        return Ok(done_response(finished));
-    }
     let part = upload.part.clone();
     let (session, prepared) = with_session(session, move |s| s.prepare(&part)).await?;
     prepared.map_err(|e| ApiError::from_io("gagal membuka unggahan", &e))?;
     upload.mirror(&session);
-    Ok(progress_response(session.offset(), upload.size))
+    Ok(state_response(&session))
 }
 
 /// `DELETE /api/v2/uploads/{id}`: abandons an upload.
@@ -749,7 +776,7 @@ async fn chunk(
     if let Some(finished) = &session.finished {
         // The phone missed the final answer and sends the last chunk again.
         return if claimed == finished.bytes {
-            Ok(done_response(finished))
+            Ok(state_response(&session))
         } else {
             Err(ApiError::OffsetMismatch {
                 offset: finished.bytes,
@@ -881,7 +908,7 @@ impl WriteJob {
             return Err(failure);
         }
         if session.offset() < upload.size {
-            return Ok(progress_response(session.offset(), upload.size));
+            return Ok(state_response(&session));
         }
 
         let (part, meta_path) = (upload.part.clone(), upload.meta_path.clone());
@@ -897,7 +924,7 @@ impl WriteJob {
             });
             ApiError::from_io("gagal menyimpan file", &e)
         })?;
-        let finished = session.finished.clone().expect("just finished");
+        let response = state_response(&session);
         self.state.uploads.remove_dir_if_empty();
         drop(session);
         // Unknown (reported as 0) for an upload that an earlier run began.
@@ -914,7 +941,7 @@ impl WriteJob {
             &self.headers,
         )
         .await;
-        Ok(done_response(&finished))
+        Ok(response)
     }
 }
 
@@ -932,16 +959,7 @@ mod tests {
             created_unix: unix_now(),
             active_unix: unix_now(),
             committed: 0,
-        }
-    }
-
-    fn session(meta: Meta) -> Session {
-        Session {
-            meta,
-            file: None,
-            pending: 0,
-            finished: None,
-            gone: false,
+            crc32: 0,
         }
     }
 
@@ -962,36 +980,69 @@ mod tests {
         let meta_path = dir.path().join("a.json");
         File::create(&part).unwrap();
 
-        let mut first = session(meta("a.bin", 10));
+        let mut first = Session::new(meta("a.bin", 10));
+        assert_eq!(first.crc32, crc32fast::hash(b""));
         first.append(&part, b"abcd").unwrap();
         first.commit(&meta_path).unwrap();
         first.append(&part, b"efg").unwrap();
         assert_eq!(first.offset(), 7);
+        assert_eq!(first.crc32, crc32fast::hash(b"abcdefg"));
         // The process dies here: "efg" was written but never committed.
         drop(first);
         assert_eq!(fs::read(&part).unwrap(), b"abcdefg");
 
         let stored: Meta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
         assert_eq!(stored.committed, 4);
-        let mut second = session(stored);
+        let mut second = Session::new(stored);
         second.prepare(&part).unwrap();
         assert_eq!(second.offset(), 4);
+        assert_eq!(second.crc32, crc32fast::hash(b"abcd"));
         assert_eq!(fs::read(&part).unwrap(), b"abcd");
         second.append(&part, b"EFGHIJ").unwrap();
         second.commit(&meta_path).unwrap();
+        assert_eq!(second.crc32, crc32fast::hash(b"abcdEFGHIJ"));
         assert_eq!(fs::read(&part).unwrap(), b"abcdEFGHIJ");
     }
 
     #[test]
-    fn a_removed_part_file_restarts_the_upload() {
+    fn a_failed_write_forgets_everything_since_the_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.part");
+        let meta_path = dir.path().join("a.json");
+        File::create(&part).unwrap();
+
+        let mut session = Session::new(meta("a.bin", 10));
+        session.append(&part, b"abcd").unwrap();
+        session.commit(&meta_path).unwrap();
+        session.append(&part, b"efg").unwrap();
+        // A handle that cannot be written to stands in for a failing disk.
+        session.file = Some(File::open(&part).unwrap());
+        assert!(session.append(&part, b"hij").is_err());
+        assert_eq!(session.offset(), 4);
+        assert_eq!(session.crc32, crc32fast::hash(b"abcd"));
+
+        session.append(&part, b"EFGHIJ").unwrap();
+        assert_eq!(session.crc32, crc32fast::hash(b"abcdEFGHIJ"));
+        assert_eq!(fs::read(&part).unwrap(), b"abcdEFGHIJ");
+    }
+
+    #[test]
+    fn a_removed_or_shortened_part_file_restarts_the_upload() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("sub").join("a.part");
-        let mut stored = meta("a.bin", 10);
-        stored.committed = 6;
-        let mut session = session(stored);
-        session.prepare(&part).unwrap();
-        assert_eq!(session.offset(), 0);
-        assert_eq!(fs::read(&part).unwrap(), b"");
+        for left in [None, Some(b"hil".as_slice())] {
+            if let Some(left) = left {
+                fs::write(&part, left).unwrap();
+            }
+            let mut stored = meta("a.bin", 10);
+            stored.committed = 6;
+            stored.crc32 = crc32fast::hash(b"hilang");
+            let mut session = Session::new(stored);
+            session.prepare(&part).unwrap();
+            assert_eq!(session.offset(), 0);
+            assert_eq!(session.crc32, crc32fast::hash(b""));
+            assert_eq!(fs::read(&part).unwrap(), b"");
+        }
     }
 
     #[test]

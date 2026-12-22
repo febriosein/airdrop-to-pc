@@ -5,7 +5,7 @@
 Berbagi file PC Windows ⇄ Android (Quick Share) dan ⇄ iPhone/iPad/Mac, **tanpa hardware tambahan**.
 Rencana lengkap ada di [PLAN.md](PLAN.md). Prioritas saat ini adalah alur iPhone ⇄ PC: rincian dan jadwalnya di [docs/rencana-ios.md](docs/rencana-ios.md). Langkah umum lainnya di [docs/rencana-berikutnya.md](docs/rencana-berikutnya.md).
 
-> Status: **Fase 0 (spike kelayakan) dan awal fase I-1 (fondasi).** Kode di repo ini adalah prototipe, belum produk. Belum ada alur yang diuji dengan ponsel sungguhan.
+> Status: **Fase 0 (spike kelayakan) dan awal fase I-1 (fondasi).** Kode di repo ini adalah prototipe, belum produk. Dengan iPhone sungguhan baru dicoba: membuka halaman lewat QR dan mengunduh foto dari PC. Alur lainnya baru diuji di browser desktop.
 
 ## Struktur
 
@@ -62,7 +62,7 @@ Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
 
 Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi secara default. Setiap iPhone mendapat tokennya sendiri dan bisa dicabut terpisah.
 
-Dari halaman web, file dikirim per potongan: kalau koneksi terputus (layar terkunci, Wi-Fi berpindah, PC dimulai ulang), unggahan dilanjutkan dari posisi terakhir saat halaman dibuka lagi (sudah diuji di browser desktop, belum di Safari iPhone). File yang persis sama tidak disimpan dua kali, dan kiriman yang tidak muat di disk ditolak sejak awal (`keep_free_mb` di pengaturan, default 1024).
+Dari halaman web, file dikirim per potongan: kalau koneksi terputus (layar terkunci, Wi-Fi berpindah, PC dimulai ulang), unggahan dilanjutkan sendiri dari posisi terakhir. Kalau halamannya yang dimuat ulang atau dimatikan iOS, unggahan itu tampil di daftar "Belum selesai": pilih file yang sama sekali lagi, dan hanya sisanya yang dikirim. Ini sudah diuji di browser desktop, belum di Safari iPhone. File yang persis sama tidak disimpan dua kali, dan kiriman yang tidak muat di disk ditolak sejak awal (`keep_free_mb` di pengaturan, default 1024).
 
 Ke arah sebaliknya, kiriman dari `qd push` muncul sendiri di halaman yang sedang terbuka di iPhone, tanpa memuat ulang, dan `qd push` memberi tahu bila ada halaman yang terbuka. Kiriman berisi beberapa file bisa diambil sekaligus lewat "Unduh semua (.zip)"; arsipnya dialirkan langsung, tanpa file sementara di PC. Kiriman dianggap selesai setelah semua filenya terkirim utuh. Status "tersimpan di <nama iPhone>" baru muncul bila ponsel mengonfirmasi lewat API (tugas Pintasan "Ambil dari PC", yang belum dirilis). Semua ini sudah diuji di browser desktop, belum di Safari iPhone.
 

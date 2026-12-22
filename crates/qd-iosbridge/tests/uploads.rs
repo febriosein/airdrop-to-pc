@@ -186,6 +186,19 @@ impl Harness {
         self.head_as(&self.token, id).await
     }
 
+    /// `GET /api/v2/uploads/{id}`.
+    async fn ask(&self, id: &str) -> Value {
+        let res = self
+            .client
+            .get(self.url(&format!("/api/v2/uploads/{id}")))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json().await.unwrap()
+    }
+
     /// Opens a connection, announces a chunk of `announced` bytes at
     /// `offset`, but sends only `sent`. The caller decides what happens to
     /// the connection next.
@@ -205,6 +218,18 @@ impl Harness {
 
 fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
+}
+
+/// The offset in an answer about an upload of `content`, after checking that
+/// its CRC-32 is the one of exactly the bytes before that offset.
+fn checked_offset(body: &Value, content: &[u8]) -> usize {
+    let offset = body["offset"].as_u64().unwrap() as usize;
+    assert_eq!(
+        body["crc32"],
+        crc32fast::hash(&content[..offset]),
+        "CRC-32 at offset {offset}"
+    );
+    offset
 }
 
 #[tokio::test]
@@ -390,10 +415,11 @@ async fn random_chunks_cuts_and_restarts_still_give_the_same_file() {
                 0 if quiet => {
                     restarts += 1;
                     h.restart().await;
-                    let seen = h.head(&id).await;
-                    assert_eq!((seen.status, seen.complete), (StatusCode::OK, false));
+                    let seen = h.ask(&id).await;
+                    assert_eq!(seen["done"], false);
                     assert_eq!(
-                        seen.offset as usize, offset,
+                        checked_offset(&seen, &content),
+                        offset,
                         "restart lost or invented bytes"
                     );
                 }
@@ -403,7 +429,7 @@ async fn random_chunks_cuts_and_restarts_still_give_the_same_file() {
                     drop(h.begin_chunk(&id, offset as u64, len, &piece[..sent]).await);
                     furthest = furthest.max(offset + sent);
                     quiet = false;
-                    let seen = h.head(&id).await.offset as usize;
+                    let seen = checked_offset(&h.ask(&id).await, &content);
                     assert!(
                         (offset..=furthest).contains(&seen),
                         "offset {seen} outside {offset}..={furthest}"
@@ -424,12 +450,22 @@ async fn random_chunks_cuts_and_restarts_still_give_the_same_file() {
                         offset = seen;
                         continue;
                     }
+                    if res.status() == StatusCode::LOCKED {
+                        // It reached the bridge even later, while this chunk
+                        // was being stored, and took over from it.
+                        resyncs += 1;
+                        furthest = furthest.max(offset + len);
+                        let seen = checked_offset(&h.ask(&id).await, &content);
+                        assert!((offset..=furthest).contains(&seen));
+                        offset = seen;
+                        continue;
+                    }
                     assert_eq!(res.status(), StatusCode::OK);
                     offset += len;
                     furthest = furthest.max(offset);
                     quiet = quiet || len > 0;
                     let body: Value = res.json().await.unwrap();
-                    assert_eq!(body["offset"], offset);
+                    assert_eq!(checked_offset(&body, &content), offset);
                     if body["done"] == true {
                         assert_eq!(offset, size);
                         break;
@@ -450,6 +486,52 @@ async fn random_chunks_cuts_and_restarts_still_give_the_same_file() {
         "{cuts} cuts, {restarts} restarts"
     );
     let _ = resyncs;
+}
+
+/// What the page does after a reload: it has lost the file, is handed one
+/// again, and must find out whether that is the same one.
+#[tokio::test]
+async fn a_file_picked_again_is_recognized_by_its_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), |_| {}).await;
+    let video: Vec<u8> = (0..90_000u32).map(|i| (i % 241) as u8).collect();
+    // As long as the video and different from it in a single byte.
+    let mut other = video.clone();
+    other[12_345] ^= 1;
+
+    let id = h.create("IMG_0001.MOV", video.len()).await;
+    h.patch(&id, 0, &video[..30_000]).await;
+    // The page dies in the middle of a chunk, and the PC restarts.
+    drop(
+        h.begin_chunk(&id, 30_000, 60_000, &video[30_000..50_000])
+            .await,
+    );
+    h.ask(&id).await;
+    h.restart().await;
+
+    let seen = h.ask(&id).await;
+    let offset = checked_offset(&seen, &video);
+    assert!((30_000..=50_000).contains(&offset), "{offset}");
+    assert_ne!(seen["crc32"], crc32fast::hash(&other[..offset]));
+
+    // It is the same video, so only the rest is sent.
+    let body: Value = h
+        .patch(&id, offset as u64, &video[offset..])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["done"], true);
+    assert_eq!(checked_offset(&body, &video), video.len());
+    assert_eq!(body["file"]["name"], "IMG_0001.MOV");
+    assert_eq!(
+        std::fs::read(h.inbox().join("IMG_0001.MOV")).unwrap(),
+        video
+    );
+    // A page that missed the end can still check the whole file.
+    let seen = h.ask(&id).await;
+    assert_eq!(seen["done"], true);
+    assert_eq!(checked_offset(&seen, &video), video.len());
 }
 
 #[tokio::test]

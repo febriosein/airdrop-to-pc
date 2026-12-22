@@ -105,16 +105,16 @@
     return (unit === 0 ? Math.round(value) : value.toFixed(1)) + ' ' + units[unit];
   }
 
-  function listItem(listId, title) {
+  function listItem(listId, name) {
     const li = document.createElement('li');
-    const name = document.createElement('span');
-    name.className = 'name';
-    name.textContent = title;
+    const title = document.createElement('span');
+    title.className = 'name';
+    title.textContent = name;
     const status = document.createElement('span');
     status.className = 'muted';
-    li.append(name, status);
+    li.append(title, status);
     $(listId).prepend(li);
-    return { li, status };
+    return { li, title, status };
   }
 
   // ---- uploads -----------------------------------------------------------
@@ -122,6 +122,11 @@
   // Files go to the PC in pieces (`/api/v2/uploads`). When the connection
   // drops (screen locked, Safari in the background, Wi-Fi roaming), the page
   // asks the PC how much it has and carries on from there.
+  //
+  // When the page itself goes away (reloaded, or thrown out of memory by
+  // iOS), the browser forgets which files were picked. Whatever had not
+  // arrived in full by then is listed when the page is opened again, and
+  // goes on where it stopped as soon as the same file is picked again.
 
   const UPLOADS_KEY = 'quickdrop-uploads';
   const PARALLEL = 2;
@@ -129,19 +134,35 @@
   // A chunk that makes no progress for this long is abandoned and resumed.
   const STALL_MS = 45000;
   const BIG_FILE = 50 * 1024 * 1024;
+  // How much is read at a time to compare a file with what the PC has.
+  const CHECK_PIECE = 4 * 1024 * 1024;
+  // How long a file the PC was never told about stays listed. The PC keeps
+  // unfinished uploads just as long.
+  const REMEMBER_MS = 24 * 60 * 60 * 1000;
 
-  // Uploads this browser started and did not finish, so that picking the
-  // same file again after a reload continues instead of starting over.
+  // Picked files that have not arrived in full: {key: {id, name, size, at}}.
+  // `id` is the PC's, or null as long as it does not know about the file.
   function rememberedUploads() {
     try { return JSON.parse(localStorage.getItem(UPLOADS_KEY)) || {}; } catch (_) { return {}; }
   }
 
-  function remember(key, id) {
+  // Reads the list again for every change: another tab may have changed it.
+  function changeRemembered(change) {
     const known = rememberedUploads();
-    if (id) known[key] = id; else delete known[key];
-    const keys = Object.keys(known);
-    while (keys.length > 50) delete known[keys.shift()];
+    change(known);
     try { localStorage.setItem(UPLOADS_KEY, JSON.stringify(known)); } catch (_) { /* storage full */ }
+  }
+
+  function remember(someJobs) {
+    changeRemembered((known) => {
+      for (const job of someJobs) {
+        known[job.key] = { id: job.id, name: job.name, size: job.file.size, at: Date.now() };
+      }
+    });
+  }
+
+  function forget(key) {
+    changeRemembered((known) => { delete known[key]; });
   }
 
   function errorMessage(body, fallback) {
@@ -200,6 +221,13 @@
     });
   }
 
+  // Tells the PC to delete what it has of an upload. Best effort: an upload
+  // nobody continues expires there anyway.
+  function abandon(id) {
+    fetch('/api/v2/uploads/' + id, { method: 'DELETE', headers: { Authorization: authHeader } })
+      .catch(() => {});
+  }
+
   function showProgress(job, sent) {
     // A late progress event must not overwrite the final status.
     if (job.finished) return;
@@ -212,14 +240,24 @@
     job.status.textContent = text;
   }
 
+  function showNote(job, text) {
+    job.note.textContent = text;
+    job.note.hidden = false;
+  }
+
   function endJob(job, className, text) {
     job.finished = true;
+    inUse.delete(job.key);
+    // What the PC already has is still of use when the file is picked again.
+    if (className === 'ok' || !job.id) forget(job.key);
+    else showStopped(job.key, job.name, job.file.size, job.offset);
     job.bar.remove();
     job.cancelButton.remove();
     job.retryButton.remove();
     job.status.textContent = text;
     job.li.classList.add(className);
     updateHint();
+    updateStopped();
   }
 
   function updateHint() {
@@ -243,30 +281,94 @@
     });
   }
 
-  // Finds out where to start: continues an upload this browser began
-  // earlier, or announces a new one. Returns true to go on, false when the
-  // job has ended, or the answer of the request that failed.
+  const CRC_TABLE = new Int32Array(256).map((_, n) => {
+    let value = n;
+    for (let bit = 0; bit < 8; bit += 1) value = (value & 1 ? 0xEDB88320 : 0) ^ (value >>> 1);
+    return value;
+  });
+
+  function updateCrc(crc, bytes) {
+    for (let i = 0; i < bytes.length; i += 1) crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+    return crc;
+  }
+
+  // Whether the job's file begins with the `length` bytes that have the
+  // CRC-32 `expected`. (crypto.subtle is not available over plain HTTP.)
+  async function beginsWith(job, length, expected) {
+    let crc = -1;
+    for (let from = 0; from < length; from += CHECK_PIECE) {
+      job.status.textContent = 'Memeriksa file… ' + Math.floor(100 * from / length) + '%';
+      const piece = job.file.slice(from, Math.min(from + CHECK_PIECE, length));
+      crc = updateCrc(crc, new Uint8Array(await piece.arrayBuffer()));
+      if (job.cancelled) return false;
+    }
+    return ~crc >>> 0 === expected;
+  }
+
+  // Lets `job` go on with the upload remembered as `key`, which stopped
+  // earlier, if its file is the same one. The content decides, not the name
+  // or date: iOS may change those each time a video is picked. Returns true
+  // if the job goes on with it, false if not, or the answer of the request
+  // that failed.
+  async function continueStopped(job, key, entry) {
+    let seen = { status: 404, body: null };
+    if (entry.id) seen = await uploadRequest(job, 'GET', '/api/v2/uploads/' + entry.id);
+    if (seen.status !== 404 && !(seen.status === 200 && seen.body)) return seen;
+    const has = seen.body && seen.status === 200 ? seen.body.offset : 0;
+    if (has === 0) {
+      // Nothing of it is on the PC: the file just picked takes its place.
+      if (seen.status === 200) abandon(entry.id);
+      forget(key);
+      return false;
+    }
+    const same = await beginsWith(job, has, seen.body.crc32);
+    if (job.cancelled) return false;
+    if (!same) {
+      showNote(job, 'Isi file ini berbeda dari yang terputus, jadi dikirim dari awal.');
+      return false;
+    }
+    forget(job.key);
+    inUse.delete(job.key);
+    job.key = key;
+    job.id = entry.id;
+    job.offset = has;
+    // The PC saves it under the name it was first sent with.
+    job.name = entry.name;
+    job.title.textContent = entry.name;
+    if (seen.body.done) {
+      endJob(job, 'ok', 'terkirim');
+      return false;
+    }
+    showNote(job, 'Dilanjutkan dari ' + formatSize(has) + '.');
+    return true;
+  }
+
+  // Finds out where to start: goes on with an upload that stopped earlier,
+  // or announces a new one. Returns true to go on, false when the job has
+  // ended, or the answer of the request that failed.
   async function begin(job) {
-    const known = rememberedUploads()[job.key];
-    if (known) {
-      const seen = await uploadRequest(job, 'GET', '/api/v2/uploads/' + known);
-      if (seen.status === 200 && seen.body && !seen.body.done && seen.body.size === job.file.size) {
-        job.id = known;
-        job.offset = seen.body.offset;
-        return true;
+    // One with the same name is the likeliest, so it comes first.
+    const stopped = Object.entries(rememberedUploads())
+      .filter(([, entry]) => entry.size === job.file.size)
+      .sort(([, a], [, b]) => (b.name === job.name) - (a.name === job.name));
+    for (const [key, entry] of stopped) {
+      if (inUse.has(key) || !rememberedUploads()[key]) continue;
+      inUse.add(key);
+      updateStopped();
+      let outcome;
+      try {
+        outcome = await continueStopped(job, key, entry);
+      } finally {
+        if (job.key !== key) inUse.delete(key);
+        updateStopped();
       }
-      if (seen.status === 200 && seen.body && seen.body.done) {
-        // It arrived in full before the page was closed.
-        remember(job.key, null);
-        endJob(job, 'ok', 'terkirim');
-        return false;
-      }
-      if (seen.status !== 0) remember(job.key, null);
+      if (job.cancelled || job.finished) return false;
+      if (outcome !== false) return outcome;
     }
     const created = await uploadRequest(
       job, 'POST', '/api/v2/uploads', { 'Content-Type': 'application/json' },
       JSON.stringify({
-        name: job.file.name || 'file',
+        name: job.name,
         size: job.file.size,
         modified: job.file.lastModified || undefined,
       }));
@@ -274,7 +376,7 @@
       job.id = created.body.id;
       job.offset = created.body.offset || 0;
       job.chunk = created.body.chunk_size || job.chunk;
-      remember(job.key, job.id);
+      remember([job]);
       return true;
     }
     return created;
@@ -291,6 +393,16 @@
       if (result.status !== 507) return 'retry';
     }
     return 'gagal: ' + errorMessage(result.body, 'HTTP ' + result.status);
+  }
+
+  // The PC no longer knows this upload: it expired, or the PC was restarted
+  // after the last piece. The file is sent again from the start; one that
+  // the PC already has is recognized there and not saved twice.
+  function startOver(job) {
+    job.id = null;
+    job.offset = 0;
+    job.note.hidden = true;
+    remember([job]);
   }
 
   async function runJob(job) {
@@ -321,7 +433,6 @@
           failures = 0;
           job.offset = sent.body.offset;
           if (sent.body.done) {
-            remember(job.key, null);
             const seconds = Math.max((performance.now() - job.started) / 1000, 0.001);
             const file = sent.body.file || {};
             const moved = job.file.size - job.startOffset;
@@ -338,14 +449,7 @@
           job.offset = sent.offset;
           continue;
         }
-        if (sent.status === 404) {
-          // The PC no longer knows this upload (it expired, or the PC was
-          // restarted after the last piece). Start over; a file the PC
-          // already has is recognized and not saved twice.
-          remember(job.key, null);
-          job.id = null;
-          job.offset = 0;
-        }
+        if (sent.status === 404) startOver(job);
         failed = sent.status === 404 ? { status: 0, body: null, offset: null } : sent;
       }
       if (!failed) continue;
@@ -360,7 +464,7 @@
         await pause(0);
         failures = 0;
       } else if (failures >= RETRY_DELAYS.length) {
-        await waitForRetry(job, 'gagal: PC tidak bisa dihubungi');
+        await waitForRetry(job, 'gagal: ' + errorMessage(failed.body, 'PC tidak bisa dihubungi'));
         failures = 0;
       } else {
         job.status.textContent = 'Terputus, mencoba lagi…';
@@ -375,20 +479,19 @@
         if (seen.status === 200 && seen.body) {
           job.offset = seen.body.offset;
           if (seen.body.done) {
-            remember(job.key, null);
             endJob(job, 'ok', 'terkirim');
             return;
           }
         } else if (seen.status === 404) {
-          remember(job.key, null);
-          job.id = null;
-          job.offset = 0;
+          startOver(job);
         }
       }
     }
   }
 
   const jobs = [];
+  // Keys of the remembered uploads that a job of this page works on.
+  const inUse = new Set();
   let running = 0;
 
   function pump() {
@@ -406,11 +509,15 @@
     }
   }
 
-  function addUpload(file) {
-    const { li, status } = listItem('uploads', file.name || 'file');
+  function createJob(file) {
+    const name = file.name || 'file';
+    const { li, title, status } = listItem('uploads', name);
     const bar = document.createElement('progress');
     bar.max = 1;
     bar.value = 0;
+    const note = document.createElement('span');
+    note.className = 'muted note';
+    note.hidden = true;
     const button = (label) => {
       const element = document.createElement('button');
       element.type = 'button';
@@ -419,8 +526,8 @@
       return element;
     };
     const job = {
-      file, li, status, bar,
-      key: [file.name, file.size, file.lastModified].join('|'),
+      file, name, li, title, status, bar, note,
+      key: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2),
       id: null, offset: 0, startOffset: 0, chunk: 8 * 1024 * 1024,
       started: 0, xhr: null, resume: null,
       queued: false, finished: false, cancelled: false,
@@ -434,25 +541,98 @@
       job.cancelled = true;
       if (job.xhr) job.xhr.abort();
       if (job.resume) job.resume();
-      if (job.id) {
-        remember(job.key, null);
-        // Best effort; an upload nobody continues expires on the PC anyway.
-        fetch('/api/v2/uploads/' + job.id, { method: 'DELETE', headers: { Authorization: authHeader } })
-          .catch(() => {});
-      }
+      if (job.id) abandon(job.id);
+      job.id = null;
       endJob(job, 'failed', 'dibatalkan');
     });
     status.textContent = formatSize(file.size) + ' · menunggu';
-    li.append(bar, job.cancelButton, job.retryButton);
-    jobs.push(job);
-    updateHint();
-    pump();
+    li.append(bar, note, job.cancelButton, job.retryButton);
+    inUse.add(job.key);
+    return job;
   }
 
   $('files').addEventListener('change', (event) => {
     const files = Array.from(event.target.files || []);
     event.target.value = '';
-    for (const file of files) addUpload(file);
+    const added = files.map(createJob);
+    remember(added);
+    jobs.push(...added);
+    updateHint();
+    pump();
+  });
+
+  // ---- uploads that wait for their file to be picked again -----------------
+
+  // Their rows ({li, status, bar}), by key.
+  const stoppedRows = new Map();
+
+  // Lists an unfinished upload, or brings its row up to date. `offset` is how
+  // much the PC has, null if it did not say.
+  function showStopped(key, name, size, offset) {
+    let row = stoppedRows.get(key);
+    if (!row) {
+      row = listItem('stopped-list', name);
+      row.bar = document.createElement('progress');
+      row.bar.max = 1;
+      row.li.append(row.bar);
+      stoppedRows.set(key, row);
+    }
+    row.bar.hidden = !offset;
+    row.bar.value = offset ? offset / size : 0;
+    row.status.textContent = offset
+      ? formatSize(offset) + ' dari ' + formatSize(size)
+      : formatSize(size) + (offset === 0 ? ' · belum terkirim' : '');
+    updateStopped();
+  }
+
+  // Hides the rows of uploads that a job works on or that are done with, and
+  // the whole block when no row is left.
+  function updateStopped() {
+    const known = rememberedUploads();
+    let shown = 0;
+    for (const [key, { li }] of stoppedRows) {
+      li.hidden = inUse.has(key) || !known[key];
+      if (!li.hidden) shown += 1;
+    }
+    $('stopped').hidden = shown === 0;
+    $('stopped-remove').textContent = shown > 1 ? 'Hapus semua' : 'Hapus';
+  }
+
+  // Another tab finished or removed one. (Each scan of the QR opens a tab.)
+  window.addEventListener('storage', updateStopped);
+
+  // Shows what an earlier visit to this page left unfinished.
+  async function listStopped() {
+    for (const [key, entry] of Object.entries(rememberedUploads())) {
+      const seen = entry.id
+        ? await uploadRequest({}, 'GET', '/api/v2/uploads/' + entry.id)
+        : null;
+      // Its file may have been picked again while the PC was being asked.
+      if (inUse.has(key) || !rememberedUploads()[key]) continue;
+      const state = seen && seen.status === 200 ? seen.body : null;
+      if (state && state.done) {
+        // The last piece arrived just before the page went away.
+        forget(key);
+        const { li, status } = listItem('uploads', entry.name);
+        li.classList.add('ok');
+        status.textContent = 'terkirim';
+      } else if (seen ? seen.status === 404 : !(Date.now() - entry.at < REMEMBER_MS)) {
+        // Expired. (Entries of an older version of this page have no `at`.)
+        forget(key);
+      } else {
+        showStopped(key, entry.name, entry.size, state ? state.offset : (seen ? null : 0));
+      }
+    }
+  }
+
+  $('stopped-remove').addEventListener('click', () => {
+    const known = rememberedUploads();
+    for (const [key, { li }] of stoppedRows) {
+      if (li.hidden || !known[key]) continue;
+      if (known[key].id) abandon(known[key].id);
+      forget(key);
+    }
+    updateStopped();
   });
 
   $('send-text').addEventListener('click', async () => {
@@ -627,6 +807,7 @@
       $('shortcut-auth').value = authHeader;
       $('app').hidden = false;
       watchDrops();
+      listStopped();
     } catch (e) {
       $('device').textContent = '';
       showError(e.message);

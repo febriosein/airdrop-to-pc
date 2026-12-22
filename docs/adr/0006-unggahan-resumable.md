@@ -1,6 +1,6 @@
 # ADR 0006 — Unggahan yang bisa dilanjutkan
 
-- **Status:** Diterima (22 Des 2026)
+- **Status:** Diterima (22 Des 2026), ditambah butir 15–17 pada hari yang sama setelah uji pertama di iPhone
 - **Konteks:** Safari menghentikan halaman saat layar iPhone terkunci atau pengguna pindah aplikasi (batasan B7 di [rencana-ios.md](../rencana-ios.md)). Dengan unggahan satu permintaan (`PUT`), video besar yang terputus harus diulang dari nol. Selain itu, tiga risiko terbuka di [threat model](../threat-model.md) menyangkut jalur yang sama: tidak ada cek ruang disk, tidak ada batas untuk ponsel yang terhubung, dan header `Host` tidak diperiksa.
 
 ## Keputusan
@@ -40,6 +40,14 @@
 13. **`/api/v2/items` dan `/api/v2/text`** adalah unggahan sederhana yang sama dengan v1, hanya dengan format galat v2. **`GET /api/v2/hello`** melaporkan versi dan fitur.
 14. **Header `Host` diperiksa di semua rute.** Alamat angka selalu diterima; nama hanya diterima bila itu nama PC ini. Nama lain dijawab 421. Ini menutup serangan *DNS rebinding* dari situs web di browser.
 
+### Setelah halaman dimuat ulang
+
+Di uji pertama dengan iPhone, unggahan video 277 MB berhenti di 48 MB dan halamannya dimuat ulang. Browser membuang pilihan file saat halaman dimuat ulang dan tidak memberi cara untuk membukanya lagi, jadi pengguna harus memilih file yang sama sekali lagi.
+
+15. **Halaman mengingat file yang belum selesai**, termasuk yang masih antre: nama, ukuran, dan `id`-nya, di `localStorage`. Saat dibuka lagi, halaman menanyakan posisinya ke PC dan menampilkannya di daftar "Belum selesai". "Hapus" membuang catatannya dan bagian yang sudah ada di PC.
+16. **Isi yang menentukan apakah filenya sama, bukan nama atau tanggal.** iOS bisa memberi nama dan tanggal baru setiap kali video yang sama dipilih. Halaman menghitung CRC-32 dari bagian file yang sudah ada di PC. Bila cocok, unggahan lanjut dari posisi itu dengan nama pertamanya. Bila tidak, file dikirim dari awal dan unggahan lama tetap di daftar.
+17. **PC menghitung CRC-32 sambil menerima** dan mencatatnya bersama jumlah byte yang tersinkron. Jawaban `GET` dan `PATCH` memuat `crc32` dari semua byte sebelum `offset`. Tidak ada yang dibaca ulang dari disk.
+
 ## Alternatif yang ditolak
 
 | Alternatif | Alasan ditolak |
@@ -47,7 +55,10 @@
 | Protokol tus lengkap | Sebagian besar fiturnya (ekstensi, penggabungan, *checksum* per potongan) tidak dibutuhkan, dan menambah pustaka di sisi ponsel. Nama header yang dipakai sengaja mirip, sehingga pindah ke tus nanti tetap mungkin |
 | `PUT` dengan `Content-Range` | Tidak ada cara baku untuk menanyakan posisi, dan Pintasan sulit mengatur header itu per potongan |
 | Status hanya di memori | Unggahan hilang setiap daemon dimulai ulang, padahal itu salah satu kasus yang ingin diselamatkan |
-| *Hash* seluruh file dari ponsel untuk deteksi duplikat | Menghitungnya di Safari untuk video beberapa GB lambat dan boros baterai. Membandingkan isi di PC cukup, dan hanya terjadi bila nama dan ukurannya sama |
+| *Hash* seluruh file dari ponsel untuk deteksi duplikat | Menghitungnya di Safari untuk video beberapa GB lambat dan boros baterai. Membandingkan isi di PC cukup, dan hanya terjadi bila nama dan ukurannya sama. (Butir 16 berbeda: dihitung hanya saat melanjutkan, dan membaca file jauh lebih cepat daripada mengirimnya ulang) |
+| Mengenali file yang dipilih ulang dari nama, ukuran, dan tanggal | iOS mengubah nama dan tanggalnya, dan dua foto berbeda bisa sama-sama bernama `image.jpg`. Salah tebak menghasilkan file campuran yang rusak |
+| SHA-256 untuk mengenali file yang dipilih ulang | `crypto.subtle` tidak tersedia di halaman HTTP biasa. Yang dicegah di sini adalah salah pilih file, bukan pemalsuan: ponsel yang terhubung memang boleh mengirim isi apa pun |
+| Membandingkan beberapa potong contoh saja | Dua rekaman yang hampir sama bisa lolos, dan hasilnya file campuran |
 | File potongan di folder data aplikasi | Folder unduhan bisa berada di drive lain, sehingga file selesai harus disalin |
 
 ## Konsekuensi
@@ -58,4 +69,8 @@
 - Nama DNS buatan router untuk PC ini (misalnya `nama-pc.lan`) ikut ditolak oleh pemeriksaan `Host`. QR memakai alamat IP dan Pintasan memakai nama `.local`, jadi alur bawaan tidak terpengaruh. Daftar nama tambahan di pengaturan belum ada.
 - Kuota byte per perangkat belum ada. Yang membatasi ponsel terhubung saat ini: cadangan ruang kosong, batas jumlah unggahan belum selesai, dan batas 64 GB per file.
 - Mode lab (`/lab/uploads`) masih memakai implementasi lamanya sendiri dan belum dipindah ke yang ini.
+- Memeriksa file yang dipilih ulang memakan waktu sebanding dengan bagian yang sudah sampai: ±330 MB per detik di browser desktop, belum diukur di iPhone.
+- Yang dibandingkan hanya bagian yang sudah sampai. Dua file yang ukurannya sama persis dan awalnya identik (misalnya dua salinan basis data) dianggap sama: isi di PC adalah file yang terakhir dipilih, tetapi namanya dari yang pertama. File bernama sama dicoba lebih dulu untuk mengurangi kemungkinan ini. Untuk bagian awal yang berbeda, peluang CRC-32 kebetulan cocok ±1 banding 4 miliar.
+- Bila iOS mengubah isi video setiap kali dipilih (misalnya menyandikannya ulang), melanjutkan setelah halaman dimuat ulang tidak mungkin dan video dikirim dari awal. Uji terpandu di mode lab (S1.12) membandingkan isinya dan mencatat apakah ini terjadi.
+- Catatan unggahan di disk menjadi versi 2. Unggahan belum selesai yang dibuat versi sebelumnya dibuang saat program dimulai.
 - Belum diuji di Safari iOS. Perilaku saat layar terkunci (spike S1.5) menentukan apakah ukuran potongan 8 MB sudah tepat.

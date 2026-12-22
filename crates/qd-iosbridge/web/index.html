@@ -26,7 +26,14 @@
         <h2>Kirim ke PC</h2>
         <label class="button primary" for="files">Pilih foto atau file</label>
         <input id="files" type="file" multiple class="visually-hidden">
-        <p id="upload-hint" class="muted" hidden>Biarkan layar menyala sampai selesai. Kalau terputus, unggahan dilanjutkan sendiri saat halaman ini dibuka lagi.</p>
+        <p id="upload-hint" class="muted" hidden>Biarkan layar menyala sampai selesai. Kalau terputus, buka lagi halaman ini untuk melanjutkan.</p>
+        <div id="stopped" class="stopped" hidden>
+          <h3>Belum selesai</h3>
+          <p class="muted">Pilih file yang sama sekali lagi untuk melanjutkan. Bagian yang sudah sampai di PC tidak dikirim ulang.</p>
+          <ul id="stopped-list" class="list"></ul>
+          <label class="button small" for="files">Pilih file yang sama</label>
+          <button id="stopped-remove" class="button small" type="button">Hapus</button>
+        </div>
         <ul id="uploads" class="list"></ul>
       </section>
 
