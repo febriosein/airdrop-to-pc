@@ -23,6 +23,7 @@ pub mod range;
 mod uploads;
 mod zip;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -1030,13 +1031,22 @@ async fn confirm(state: &AppState, request: UploadRequest) -> Result<(), ApiErro
 
 // ---- static page --------------------------------------------------------
 
-async fn index() -> Response {
+async fn index(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let page = if state.lab.is_some() {
+        Cow::Owned(lab::guided_page(&state, peer, &headers, INDEX_HTML).await)
+    } else {
+        Cow::Borrowed(INDEX_HTML)
+    };
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CONTENT_SECURITY_POLICY, CSP),
         ],
-        INDEX_HTML,
+        page,
     )
         .into_response()
 }

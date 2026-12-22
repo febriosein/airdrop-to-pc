@@ -559,6 +559,7 @@ Sebelum uji, dibuat **"lab iOS"**: beberapa endpoint percobaan di `qd bridge --l
 | **S1.9** | Profil CA lokal: bisa dipasang dan dipercaya di iOS 26? *Name constraints* dihormati? Pintasan memercayainya? | Mode aman (T3) |
 | **S1.10** | Pembanding: aplikasi File iOS → "Sambungkan ke Server" (SMB) ke folder bersama Windows. Seberapa praktis? | Apakah perlu didokumentasikan sebagai alternatif |
 | **S1.11** | LocalSend di iPhone: terima dari PC saat aplikasi di latar depan/belakang (pakai LocalSend untuk Windows sebagai pengirim) | Tingkat B |
+| **S1.12–S1.14** | Halaman utama di Safari: unggahan selamat dari layar terkunci, kiriman baru muncul sendiri (*long-poll*), zip terbuka di aplikasi File? | Memastikan [ADR 0006](adr/0006-unggahan-resumable.md) dan [ADR 0007](adr/0007-kiriman-v2-dan-zip.md) di iPhone |
 
 **Gerbang G0 (gabungan, target 5 Januari 2027):** hasil S0.x dan S1.x menentukan cabang di §5–§10. Tanggal ini menggantikan 29 Desember di rencana sebelumnya, karena lab iOS perlu dibuat dulu.
 

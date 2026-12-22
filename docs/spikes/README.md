@@ -13,6 +13,7 @@ Semua spike memakai hardware yang sudah ada. Hasil setiap spike ditulis di file 
 | [S0.7](S0.7-hotspot.md) | Hotspot Wi-Fi Direct legacy di RTL8852BE | `qd hotspot` | 🟡 Alat siap. **Menunggu uji (memancarkan Wi-Fi baru)** |
 | [S0.8](S0.8-riset-driver.md) | Riset meja: driver Wi-Fi kustom untuk AWDL | — | 🔴 Selesai: **No-Go** ([ADR 0003](../adr/0003-tidak-membuat-driver-wifi-kustom.md)) |
 | [S1.1–S1.8](S1-lab-ios.md) | Asumsi iOS: Layar Utama, unggah per chunk saat terkunci, format file, tautan `shortcuts://`, `.local`, pemicu satu gerakan | `qd bridge --lab` | 🟡 Lab siap, lulus di browser desktop. **Menunggu sesi di iPhone** |
+| [S1.12–S1.14](S1-lab-ios.md) | Halaman utama di Safari: unggahan saat layar terkunci, kiriman muncul sendiri, zip di aplikasi File | `qd bridge --lab` | 🟡 Lulus di browser desktop. **Menunggu sesi di iPhone** |
 | [S1.10, S1.11](S1-lab-ios.md#d-opsional) | SMB lewat aplikasi File; LocalSend | — | ⚪ Opsional |
 | S1.9 | Profil CA lokal untuk HTTPS | — | ⚪ Ditunda ke lab tahap 2 |
 

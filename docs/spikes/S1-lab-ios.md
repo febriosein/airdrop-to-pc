@@ -16,25 +16,30 @@ Satu sesi uji (±1,5–2 jam) untuk membuktikan asumsi iOS di [rencana-ios.md §
 | S1.8 Nama `.local` dari Safari dan dari Pintasan | Bagian 2 dan 7 | Otomatis |
 | S1.2 Pintasan mengunduh lalu menyimpan ke Foto | Pintasan "Ambil (lab)" | Manual (tombol di bagian 8) |
 | S1.7 Pemicu satu gerakan | Pengaturan iPhone | Manual |
+| S1.12 Unggahan di halaman utama selamat dari layar terkunci atau halaman yang dimuat ulang | Uji terpandu | Otomatis, lengkap dengan lini masa |
+| S1.13 Kiriman baru muncul sendiri (*long-poll*) | Uji terpandu | Otomatis |
+| S1.14 "Unduh semua (.zip)" terbuka di aplikasi File | Uji terpandu | Satu pertanyaan di akhir |
 | S1.10 SMB lewat aplikasi File, S1.11 LocalSend | Di luar halaman | Manual, opsional |
 | S1.9 Profil CA untuk HTTPS | — | **Ditunda** ke lab tahap 2 (baru dibutuhkan sebelum fase I-6) |
 
 ## Yang sudah terverifikasi tanpa iPhone (22 Des 2026)
 
-- 27 test jembatan lulus, termasuk: koneksi diputus di tengah chunk → 700.000 byte yang sudah tiba tetap tersimpan dan unggahan lanjut dari sana; Range (206/416); cookie dan `?k=` hanya berlaku di mode lab.
+- 89 test jembatan lulus, termasuk: koneksi diputus di tengah chunk → 700.000 byte yang sudah tiba tetap tersimpan dan unggahan lanjut dari sana; Range (206/416); cookie dan `?k=` hanya berlaku di mode lab.
 - Halaman lab dicoba di browser desktop: lingkungan terdeteksi, unggah 9 MB dalam 3 chunk, tabel format, pratinjau gambar, catatan manual, dan uji Layar Utama (varian B) semuanya tercatat di file hasil. Tanpa error konsol.
+- Uji terpandu dicoba di browser desktop untuk empat keadaan: halaman tetap hidup; halaman dimuat ulang lalu video yang sama muncul dengan nama dan tanggal lain (unggahan lanjut dari 32 MB); unggahan selesai selagi halaman mati; dan video yang isinya berubah di dua tempat (dilaporkan "BEDA di 2 dari 26 blok"). Semuanya tercatat benar.
 
 **Belum terverifikasi:** semua perilaku di Safari iOS dan aplikasi Pintasan. Itulah gunanya sesi ini.
 
 ## Persiapan
 
-1. PC dan iPhone di **Wi-Fi yang sama**, profil jaringan Windows **Private**.
-2. Di folder proyek:
+1. PC dan iPhone di **Wi-Fi yang sama** dan tepercaya (rumah, bukan kafe). Profil jaringan Windows sebaiknya **Private**. Profil Public juga bisa, asalkan firewall sudah mengizinkan `qd.exe` di profil itu.
+2. **Cegah PC tidur** selama sesi: banyak PC tidur setelah beberapa menit tanpa sentuhan, dan itu memutus uji. Biarkan juga layar laptop terbuka.
+3. Siapkan minimal dua file kecil untuk uji zip (foto atau dokumen apa saja), lalu di folder proyek:
    ```powershell
-   cargo run --release -p qd-cli -- bridge --lab
+   cargo run --release -p qd-cli -- bridge --lab --share <file 1> --share <file 2>
    ```
-3. Bila dialog Windows Firewall muncul, izinkan untuk **Private networks**.
-4. Pindai QR di terminal dengan Kamera iPhone. Halaman "QuickDrop Lab" terbuka dan menampilkan "Terhubung ke …".
+4. Bila dialog Windows Firewall muncul, izinkan untuk **Private networks**.
+5. Pindai QR di terminal dengan Kamera iPhone. Halaman "QuickDrop Lab" terbuka dan menampilkan "Terhubung ke …".
 
 > **Mode lab melonggarkan pengamanan.** Selama berjalan, cookie lab dan parameter `?k=` di URL diterima sebagai pengganti token, dan file yang diunggah otomatis bisa diunduh lagi. Pakai hanya di Wi-Fi rumah, dan hentikan dengan Ctrl+C setelah selesai. Kunci lab berganti setiap kali dijalankan.
 
@@ -44,12 +49,15 @@ Satu sesi uji (±1,5–2 jam) untuk membuktikan asumsi iOS di [rencana-ios.md §
 
 | Bagian | Yang Anda lakukan |
 |---|---|
+| **Mulai di sini: uji terpandu** | Ketuk **Mulai uji terpandu**. Halaman utama terbuka dengan kotak petunjuk di atasnya: pilih video besar, kunci layar, buka lagi, unduh zip. Ikuti kotaknya. Setiap kejadian (halaman tersembunyi, dimuat ulang, unggahan berhenti atau lanjut) terkirim sendiri ke PC, jadi tidak ada yang perlu dicatat. Di akhir, video yang sama dipilih dua kali untuk melihat apakah iOS memberikan isi yang sama; itu menentukan apakah unggahan bisa lanjut setelah halaman dimuat ulang |
 | **1. Lingkungan** | Tidak ada. Sudah tercatat saat halaman terbuka |
 | **2. Alamat .local** | Ketuk **Buka lewat nama .local**. Bila halaman lab terbuka lagi, itu tercatat sebagai berhasil. Bila gagal, kembali dan catat "Gagal" untuk S1.8 di bagian 8 |
 | **3. Layar Utama** | Ketuk **Varian A** → Bagikan → **Tambah ke Layar Utama** → buka ikonnya dari Layar Utama. Halaman menampilkan "Tetap masuk ✓" atau "Tidak masuk ✗". Kembali ke Safari, ulangi untuk **Varian B** dengan nama lain |
-| **4. Unggah per chunk** | Pilih video besar. Saat berjalan: kunci layar ±20 detik, buka lagi. Lalu pindah ke aplikasi lain ±20 detik, kembali. Tunggu sampai "SELESAI" atau "GAGAL". Ulangi sekali dengan ukuran chunk lain bila sempat |
+| **4. Unggah per chunk** (opsional) | Uji lama, sudah tercakup uji terpandu. Pilih video besar. Saat berjalan: kunci layar ±20 detik, buka lagi. Lalu pindah ke aplikasi lain ±20 detik, kembali. Tunggu sampai "SELESAI" atau "GAGAL". Ulangi sekali dengan ukuran chunk lain bila sempat |
 | **5. Format file** | Ketuk **Unggah biasa**, pilih 2–3 foto (satu Live Photo bila ada) dan satu video pendek. Tabel menampilkan format yang tiba |
 | **6. Dari PC** | Untuk video: **Uji putar** lalu ketuk putar. Untuk gambar: **Tampilkan**, tekan-lama gambarnya, pilih "Simpan ke Foto", lalu catat hasilnya di S1.4 (bagian 8) |
+
+> Tombol **Berhasil / Gagal / Lewati** di bagian 8 hanya mencatat hasil; tidak menjalankan uji. Coba dulu langkahnya, baru tekan.
 
 ### B. Pintasan (±45 menit)
 
@@ -116,6 +124,7 @@ File hasil memuat alamat IP lokal, nama file, dan jenis browser. File itu sudah 
 
 | Gejala | Coba |
 |---|---|
+| Halaman tidak terbuka sama sekali | iPhone di Wi-Fi yang sama (bukan jaringan tamu)? VPN di iPhone mati? PC tidak tidur? Firewall mengizinkan `qd.exe` untuk profil jaringan yang aktif? |
 | Halaman menampilkan "Mode lab tidak aktif di PC" | Jalankan dengan `--lab` |
 | QR membuka halaman tapi tidak terhubung | Wi-Fi sama? Profil Private? Bila IP di terminal salah (VPN/adapter virtual): `--ip 192.168.x.y` |
 | "Hasil tidak terkirim" | Lihat terminal. Token berganti? Pindai ulang QR |
@@ -131,9 +140,12 @@ _Diisi dari `qd-lab-hasil.jsonl` setelah sesi:_
 | S1.2 unduh → Simpan ke Foto (foto / video besar) | | |
 | S1.3 Layar Utama: varian A (cookie) / varian B (tautan mulai) | | |
 | S1.4 putar video dari tautan / simpan gambar | | |
-| S1.5 unggah per chunk saat terkunci (web) / Pintasan saat terkunci | | |
+| S1.5 unggah per chunk saat terkunci (web) / Pintasan saat terkunci | Belum tuntas | 22 Des: unggahan 277 MB berhenti di 48 MB dan halaman lab dimuat ulang. Belum diketahui penyebabnya (iOS atau pengguna); diulang lewat uji terpandu |
 | S1.6 format: Safari vs Pintasan (foto, Live Photo, video) | | |
 | S1.7 Tombol Tindakan / Ketuk Belakang / Pusat Kontrol / otomasi Wi-Fi | | |
 | S1.8 `.local` dari Safari / dari Pintasan | | |
 | S0.2 Pintasan kirim (foto, video ≥ 1 GB, MB/s) | | |
 | S1.10 SMB, S1.11 LocalSend | | |
+| S1.12 halaman utama: unggahan saat layar terkunci / halaman dimuat ulang | | |
+| S1.13 halaman utama: kiriman muncul sendiri | | |
+| S1.14 halaman utama: zip terbuka di aplikasi File | | |

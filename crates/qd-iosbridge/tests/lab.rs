@@ -194,7 +194,7 @@ async fn downloads_support_byte_ranges() {
 async fn lab_routes_exist_only_in_lab_mode() {
     let dir = tempfile::tempdir().unwrap();
     let off = Harness::start(dir.path(), false, vec![]).await;
-    for path in ["/lab", "/lab/whoami", "/lab/lab.js"] {
+    for path in ["/lab", "/lab/whoami", "/lab/lab.js", "/lab/guide.js"] {
         let res = off.client.get(off.url(path)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
     }
@@ -206,6 +206,8 @@ async fn lab_routes_exist_only_in_lab_mode() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let page = off.client.get(off.url("/")).send().await.unwrap();
+    assert!(!page.text().await.unwrap().contains("/lab/"));
     // Without lab mode, ?k= is never a credential.
     let res = off
         .client
@@ -558,4 +560,37 @@ async fn upload_sessions_can_be_cancelled_and_reject_overflow() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+/// In lab mode the main page brings the on-screen guide along, and the PC
+/// notes that a phone asked for it.
+#[tokio::test]
+async fn the_main_page_carries_the_guide_in_lab_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path(), true, vec![]).await;
+    let page = h.client.get(h.url("/")).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let csp = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
+    let html = page.text().await.unwrap();
+    let app = html.find("<script src=\"/app.js\"></script>").unwrap();
+    let guide = html
+        .find("<script src=\"/lab/guide.js\"></script>")
+        .unwrap();
+    assert!(app < guide, "the guide needs the token app.js stores");
+    assert_eq!(html.matches("</body>").count(), 1);
+
+    let js = h.client.get(h.url("/lab/guide.js")).send().await.unwrap();
+    assert!(
+        js.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    let lines = h.result_lines();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["kind"], "halaman");
 }

@@ -40,6 +40,7 @@ use super::{
 
 const LAB_HTML: &str = include_str!("../web/lab.html");
 const LAB_JS: &str = include_str!("../web/lab.js");
+const GUIDE_JS: &str = include_str!("../web/guide.js");
 const LAB_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                        connect-src 'self'; img-src 'self' data:; media-src 'self'; \
                        form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -52,6 +53,7 @@ const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 const MAX_RESULTS: usize = 5000;
 const MAX_RANGE_NOTES: usize = 30;
 const MAX_HOME_PROBES: usize = 200;
+const MAX_PAGE_NOTES: usize = 200;
 const MAX_LISTED: usize = 200;
 
 const UPLOAD_OFFSET: &str = "upload-offset";
@@ -69,6 +71,7 @@ pub(crate) struct LabState {
     results_written: AtomicUsize,
     ranges_noted: AtomicUsize,
     home_probes: AtomicUsize,
+    pages_noted: AtomicUsize,
     append_lock: tokio::sync::Mutex<()>,
 }
 
@@ -112,6 +115,7 @@ impl LabState {
             results_written: AtomicUsize::new(0),
             ranges_noted: AtomicUsize::new(0),
             home_probes: AtomicUsize::new(0),
+            pages_noted: AtomicUsize::new(0),
             append_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -217,6 +221,7 @@ pub(crate) fn add_routes(router: Router<Shared>, state: Shared) -> Router<Shared
     router
         .route("/lab", get(page))
         .route("/lab/lab.js", get(script))
+        .route("/lab/guide.js", get(guide))
         .route("/lab/whoami", get(whoami))
         .route("/lab/setup", post(setup))
         .route(
@@ -309,6 +314,35 @@ async fn script() -> Response {
         LAB_JS,
     )
         .into_response()
+}
+
+async fn guide() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        GUIDE_JS,
+    )
+        .into_response()
+}
+
+/// The main page with the on-screen test guide added. Also records that a
+/// phone asked for the page (first few only; no credentials are needed).
+pub(crate) async fn guided_page(
+    state: &Shared,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    page: &str,
+) -> String {
+    if let Some(lab) = &state.lab {
+        if lab.pages_noted.fetch_add(1, Ordering::Relaxed) < MAX_PAGE_NOTES {
+            let data = json!({ "user_agent": user_agent(headers) });
+            lab.append(state, peer, "halaman", "halaman utama diminta".into(), data)
+                .await;
+        }
+    }
+    page.replace(
+        "</body>",
+        "  <script src=\"/lab/guide.js\"></script>\n</body>",
+    )
 }
 
 /// `GET /lab/whoami` (no credentials needed): what this request carried.
