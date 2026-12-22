@@ -19,28 +19,30 @@ mod lab;
 pub mod mdns;
 mod outbox;
 pub mod range;
+mod uploads;
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as UrlPath, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt;
-use qd_security::{FinishedFile, IncomingFile, SinkError, is_potentially_dangerous};
+use qd_security::{FinishOptions, FinishedFile, IncomingFile, SinkError, is_potentially_dangerous};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
@@ -53,6 +55,8 @@ pub use mdns::hostname_for;
 use outbox::Outbox;
 pub use outbox::{DropInfo, DropItem};
 use range::{ByteRange, parse_range};
+use uploads::UploadStore;
+pub use uploads::{CHUNK_SIZE as UPLOAD_CHUNK_SIZE, PARTIAL_DIR};
 
 /// Fixed default port, so a Shortcut configured once keeps working.
 pub const DEFAULT_PORT: u16 = 53880;
@@ -60,12 +64,15 @@ pub const DEFAULT_PORT: u16 = 53880;
 pub const MAX_UPLOAD: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 /// Bytes buffered before each disk write.
-const WRITE_BATCH: usize = 1024 * 1024;
+pub(crate) const WRITE_BATCH: usize = 1024 * 1024;
+/// Free space left alone on the download folder's volume by default.
+pub const DEFAULT_KEEP_FREE: u64 = 1024 * 1024 * 1024;
 /// Failed logins from one IP before it is locked out.
 const AUTH_FAILURE_LIMIT: u32 = 10;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(5 * 60);
-/// How often "last seen" times of paired devices are written to disk.
-const DEVICE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often "last seen" times of paired devices are written to disk and
+/// abandoned uploads are cleaned up.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60);
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -121,6 +128,9 @@ pub struct BridgeConfig {
     pub confirm_uploads: bool,
     /// Files the phone may download.
     pub outbox: Vec<PathBuf>,
+    /// Free space to leave alone on the download folder's volume. Uploads
+    /// that would cut into it are refused (HTTP 507).
+    pub keep_free: u64,
     /// Enables the experimental `/lab` routes and appends their results
     /// (JSON lines) to this file. For device spikes only.
     pub lab: Option<PathBuf>,
@@ -142,6 +152,7 @@ impl BridgeConfig {
             devices: None,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
             confirm_uploads: false,
+            keep_free: DEFAULT_KEEP_FREE,
             outbox: Vec::new(),
             lab: None,
         }
@@ -175,6 +186,8 @@ pub enum BridgeEvent {
         bytes: u64,
         seconds: f64,
         dangerous: bool,
+        /// The folder already had this exact file; no new copy was made.
+        duplicate: bool,
         motw_error: Option<String>,
     },
     UploadFailed {
@@ -240,6 +253,10 @@ struct AppState {
     outbox: Mutex<Outbox>,
     /// Paired devices, when per-device pairing is on.
     devices: Option<DeviceStore>,
+    /// Resumable uploads, including ones left by an earlier run.
+    uploads: UploadStore,
+    /// Names this PC may be addressed by (see [`check_host`]).
+    allowed_hosts: Vec<String>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     port: u16,
     lab: Option<lab::LabState>,
@@ -393,11 +410,18 @@ impl Bridge {
             Some(path) => Some(DeviceStore::load(path)?),
             None => None,
         };
+        let download_dir = config.download_dir.clone();
+        let uploads = tokio::task::spawn_blocking(move || UploadStore::open(&download_dir))
+            .await
+            .map_err(io::Error::other)?;
+        let allowed_hosts = allowed_host_names(&config);
         let state = Arc::new(AppState {
             config,
             handler,
             outbox: Mutex::new(outbox),
             devices,
+            uploads,
+            allowed_hosts,
             auth_failures: Mutex::new(HashMap::new()),
             port,
             lab,
@@ -428,32 +452,30 @@ impl Bridge {
     /// Serves until the listener fails.
     pub async fn run(self) -> io::Result<()> {
         let _advertisement = self.advertisement;
-        // Writes "last seen" times of paired devices now and then.
-        let flusher = self.state.devices.is_some().then(|| {
-            let state = self.state.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(DEVICE_FLUSH_INTERVAL);
-                loop {
-                    tick.tick().await;
-                    let state = state.clone();
-                    let flushed = tokio::task::spawn_blocking(move || {
-                        state.devices.as_ref().map(DeviceStore::flush)
-                    })
-                    .await;
-                    if let Ok(Some(Err(e))) = flushed {
-                        warn!("gagal menyimpan daftar perangkat: {e}");
-                    }
+        // Now and then: writes "last seen" times of paired devices, and
+        // deletes resumable uploads nobody came back for.
+        let state = self.state.clone();
+        let housekeeping = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+            loop {
+                tick.tick().await;
+                let state = state.clone();
+                let flushed = tokio::task::spawn_blocking(move || {
+                    state.uploads.purge();
+                    state.devices.as_ref().map(DeviceStore::flush)
+                })
+                .await;
+                if let Ok(Some(Err(e))) = flushed {
+                    warn!("gagal menyimpan daftar perangkat: {e}");
                 }
-            })
+            }
         });
         let served = axum::serve(
             self.listener,
             router(self.state).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-        if let Some(flusher) = flusher {
-            flusher.abort();
-        }
+        housekeeping.abort();
         served
     }
 }
@@ -467,32 +489,44 @@ fn shortcut_base_url(state: &AppState) -> Option<String> {
 }
 
 fn router(state: Shared) -> Router {
+    let upload_limit = || DefaultBodyLimit::max(MAX_UPLOAD as usize);
+    let text_limit = || DefaultBodyLimit::max(MAX_TEXT);
     let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/api/v1/info", get(info))
+        .route("/api/v2/hello", get(hello))
         .route(
             "/api/v2/pair",
             post(pair).layer(DefaultBodyLimit::max(4096)),
         )
+        // Simple uploads; v2 differs from v1 only in its error format.
         .route(
             "/api/v1/upload",
-            post(upload_multipart).layer(DefaultBodyLimit::max(MAX_UPLOAD as usize)),
+            post(upload_multipart).layer(upload_limit()),
+        )
+        .route(
+            "/api/v2/items",
+            post(upload_multipart).layer(upload_limit()),
         )
         .route("/api/v1/upload/{name}", put(upload_raw))
-        .route(
-            "/api/v1/text",
-            post(receive_text).layer(DefaultBodyLimit::max(MAX_TEXT)),
-        )
+        .route("/api/v2/items/{name}", put(upload_raw))
+        .route("/api/v1/text", post(receive_text).layer(text_limit()))
+        .route("/api/v2/text", post(receive_text).layer(text_limit()))
         .route("/api/v1/outbox", get(list_outbox))
         .route("/d/{key}/{name}", get(download));
+    let router = uploads::add_routes(router);
     let router = if state.lab.is_some() {
         lab::add_routes(router, state.clone())
     } else {
         router
     };
+    // The last layer added runs first: headers on everything, then the v2
+    // error format (also for a refused host), then the host check.
     router
+        .layer(middleware::from_fn_with_state(state.clone(), check_host))
+        .layer(middleware::from_fn(v2_errors))
         .layer(middleware::map_response(security_headers))
         .with_state(state)
 }
@@ -517,7 +551,7 @@ async fn security_headers(mut response: Response) -> Response {
 // ---- errors -------------------------------------------------------------
 
 #[derive(Debug)]
-enum ApiError {
+pub(crate) enum ApiError {
     Unauthorized,
     TooManyAttempts,
     Declined,
@@ -525,26 +559,140 @@ enum ApiError {
     BadRequest(String),
     NotFound,
     Internal(String),
+    /// The download folder's volume cannot take the file. `needed == 0`
+    /// means the disk filled up while writing.
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
+    /// A chunk was sent for the wrong position; `offset` is the right one.
+    OffsetMismatch {
+        offset: u64,
+        size: u64,
+    },
+    /// Another request is still writing to the same upload.
+    Busy,
+    TooManyUploads,
+    /// The request was addressed to a host name that is not this PC's.
+    BadHost,
+}
+
+/// Stable code and message of a failed request, kept on the response so
+/// that `/api/v2` can present it in its own format.
+#[derive(Debug, Clone)]
+struct ErrorInfo {
+    code: &'static str,
+    message: String,
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+impl ApiError {
+    /// An I/O failure; a full disk gets its own status.
+    pub(crate) fn from_io(context: &str, error: &io::Error) -> Self {
+        if error.kind() == io::ErrorKind::StorageFull {
+            Self::NoSpace {
+                needed: 0,
+                available: 0,
+            }
+        } else {
+            Self::Internal(format!("{context}: {error}"))
+        }
+    }
+
+    fn parts(&self) -> (StatusCode, &'static str, String) {
+        match self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "token tidak valid".to_string(),
+            ),
+            Self::TooManyAttempts => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "terlalu banyak percobaan gagal, coba lagi nanti".to_string(),
+            ),
+            Self::Declined => (
+                StatusCode::FORBIDDEN,
+                "declined",
+                "ditolak di PC".to_string(),
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "file terlalu besar".to_string(),
+            ),
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "tidak ditemukan".to_string(),
+            ),
+            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", m.clone()),
+            Self::NoSpace { needed: 0, .. } => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "insufficient_storage",
+                "ruang disk di PC penuh".to_string(),
+            ),
+            Self::NoSpace { needed, available } => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "insufficient_storage",
+                format!(
+                    "ruang disk di PC tidak cukup: butuh {}, tersedia {}",
+                    human_bytes(*needed),
+                    human_bytes(*available)
+                ),
+            ),
+            Self::OffsetMismatch { offset, .. } => (
+                StatusCode::CONFLICT,
+                "offset_mismatch",
+                format!("PC sudah menerima {offset} byte; lanjutkan dari sana"),
+            ),
+            Self::Busy => (
+                StatusCode::LOCKED,
+                "busy",
+                "unggahan ini sedang ditulis oleh permintaan lain".to_string(),
+            ),
+            Self::TooManyUploads => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_uploads",
+                "terlalu banyak unggahan yang belum selesai".to_string(),
+            ),
+            Self::BadHost => (
+                StatusCode::MISDIRECTED_REQUEST,
+                "bad_host",
+                "alamat yang dipakai bukan alamat PC ini".to_string(),
+            ),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "token tidak valid".to_string()),
-            Self::TooManyAttempts => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "terlalu banyak percobaan gagal, coba lagi nanti".to_string(),
-            ),
-            Self::Declined => (StatusCode::FORBIDDEN, "ditolak di PC".to_string()),
-            Self::TooLarge => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "file terlalu besar".to_string(),
-            ),
-            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            Self::NotFound => (StatusCode::NOT_FOUND, "tidak ditemukan".to_string()),
-            Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
-        };
-        (status, Json(serde_json::json!({ "error": message }))).into_response()
+        let (status, code, message) = self.parts();
+        let mut response = (status, Json(serde_json::json!({ "error": message }))).into_response();
+        if let Self::OffsetMismatch { offset, size } = self {
+            let headers = response.headers_mut();
+            headers.insert("upload-offset", HeaderValue::from(offset));
+            headers.insert("upload-length", HeaderValue::from(size));
+        }
+        response
+            .extensions_mut()
+            .insert(ErrorInfo { code, message });
+        response
     }
 }
 
@@ -552,20 +700,187 @@ impl From<SinkError> for ApiError {
     fn from(e: SinkError) -> Self {
         match e {
             SinkError::TooLarge { .. } => Self::TooLarge,
+            SinkError::NoSpace { needed, available } => Self::NoSpace { needed, available },
+            SinkError::Io(e) => Self::from_io("gagal menulis file", &e),
             other => Self::Internal(other.to_string()),
         }
     }
 }
 
-fn join_error(e: tokio::task::JoinError) -> ApiError {
+pub(crate) fn join_error(e: tokio::task::JoinError) -> ApiError {
     ApiError::Internal(format!("tugas penulisan gagal: {e}"))
+}
+
+fn generic_error(status: StatusCode) -> ErrorInfo {
+    let (code, message) = match status {
+        StatusCode::NOT_FOUND => ("not_found", "tidak ditemukan"),
+        StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "metode tidak didukung"),
+        StatusCode::PAYLOAD_TOO_LARGE => ("too_large", "terlalu besar"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            ("unsupported_media_type", "Content-Type tidak didukung")
+        }
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            ("bad_request", "permintaan tidak valid")
+        }
+        status if status.is_server_error() => ("internal", "kesalahan di PC"),
+        _ => ("error", "permintaan gagal"),
+    };
+    ErrorInfo {
+        code,
+        message: message.to_string(),
+    }
+}
+
+/// Presents every error of `/api/v2` as
+/// `{"error": {"code": "...", "message": "..."}}`: a stable code for
+/// Shortcuts and a message for people. `/api/v1` keeps `{"error": "..."}`.
+async fn v2_errors(request: Request, next: Next) -> Response {
+    let v2 = request.uri().path().starts_with("/api/v2/");
+    let response = next.run(request).await;
+    if !v2 {
+        return response;
+    }
+    let status = response.status();
+    let info = match response.extensions().get::<ErrorInfo>() {
+        Some(info) => info.clone(),
+        None if status.is_client_error() || status.is_server_error() => generic_error(status),
+        None => return response,
+    };
+    let (mut parts, _) = response.into_parts();
+    let body = serde_json::json!({
+        "error": { "code": info.code, "message": info.message }
+    })
+    .to_string();
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
+}
+
+// ---- host check ---------------------------------------------------------
+
+/// Names this PC may be addressed by, lower case.
+fn allowed_host_names(config: &BridgeConfig) -> Vec<String> {
+    let mut names = vec!["localhost".to_string()];
+    let mut add = |name: &str| {
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        for candidate in [format!("{name}.local"), name] {
+            if !names.contains(&candidate) {
+                names.push(candidate);
+            }
+        }
+    };
+    if let Some(hostname) = &config.hostname {
+        add(hostname);
+    }
+    for variable in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(variable) {
+            add(&value);
+        }
+    }
+    names
+}
+
+/// Whether a `Host` header value names this PC: a numeric address, or one
+/// of `names`. The port is ignored.
+fn host_allowed(names: &[String], host: &str) -> bool {
+    let host = host.trim();
+    let digits = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(address, port)| {
+            address.parse::<Ipv6Addr>().is_ok()
+                && (port.is_empty() || port.strip_prefix(':').is_some_and(digits))
+        });
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if digits(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    names.contains(&name)
+}
+
+/// Refuses requests addressed to a name that is not this PC's.
+///
+/// A web page on another site can point its own domain at this PC's address
+/// ("DNS rebinding") and so reach the bridge from the user's browser as if
+/// it were the same site. Such requests carry the attacker's domain in
+/// `Host`. Numeric addresses cannot be rebound and are always accepted.
+async fn check_host(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    let allowed = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()))
+        .is_some_and(|host| host_allowed(&state.allowed_hosts, host));
+    if allowed {
+        next.run(request).await
+    } else {
+        ApiError::BadHost.into_response()
+    }
+}
+
+// ---- disk space and file times ------------------------------------------
+
+/// Refuses an upload of `needed` bytes unless the download folder's volume
+/// can take it while keeping the configured reserve free and leaving room
+/// for the resumable uploads already promised.
+pub(crate) fn check_space(state: &AppState, needed: u64) -> Result<(), ApiError> {
+    // If the free space cannot be read, a full disk shows up as a write
+    // error instead.
+    let Ok(available) = qd_security::available_space(&state.config.download_dir) else {
+        return Ok(());
+    };
+    let usable = available
+        .saturating_sub(state.config.keep_free)
+        .saturating_sub(state.uploads.reserved());
+    if needed > usable {
+        return Err(ApiError::NoSpace {
+            needed,
+            available: usable,
+        });
+    }
+    Ok(())
+}
+
+/// A client-supplied modification time (milliseconds since 1970), if it is
+/// plausible: 1980 or later and at most a day ahead of this PC's clock.
+pub(crate) fn modified_time(ms: u64) -> Option<SystemTime> {
+    const YEAR_1980_MS: u64 = 315_532_800_000;
+    let time = UNIX_EPOCH.checked_add(Duration::from_millis(ms))?;
+    let latest = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+    (ms >= YEAR_1980_MS && time <= latest).then_some(time)
+}
+
+/// How simple uploads are put in place: with the time from `X-QD-Modified`
+/// (milliseconds since 1970), and without a second copy of a file the
+/// folder already has.
+fn finish_options(headers: &HeaderMap) -> FinishOptions {
+    FinishOptions {
+        modified: headers
+            .get("x-qd-modified")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .and_then(modified_time),
+        skip_duplicate: true,
+    }
 }
 
 // ---- auth ---------------------------------------------------------------
 
 /// Who an authorized request came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Caller {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Caller {
     /// Holder of the shared token.
     Shared,
     /// A paired device, by id.
@@ -753,6 +1068,37 @@ async fn info(
     }))
 }
 
+/// `GET /api/v2/hello`: who this is and what it can do. Meant as the first
+/// call of a client: quick, and it tells a wrong token from a wrong address.
+async fn hello(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = authorize(&state, &headers, peer)?;
+    Ok(Json(serde_json::json!({
+        "name": state.config.device_name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "api": 2,
+        "device_id": match caller {
+            Caller::Device(id) => Some(id),
+            Caller::Shared => None,
+        },
+        "features": [
+            "resumable-upload",
+            "range-download",
+            "file-times",
+            "duplicate-detection",
+        ],
+        "upload": {
+            "chunk_size": uploads::CHUNK_SIZE,
+            "max_size": MAX_UPLOAD,
+        },
+        "shortcut_url": shortcut_base_url(&state),
+        "confirm_uploads": state.config.confirm_uploads,
+    })))
+}
+
 // ---- uploads ------------------------------------------------------------
 
 /// Streams an upload to disk through [`IncomingFile`], writing on the
@@ -802,13 +1148,13 @@ impl Saver {
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<(FinishedFile, u64), ApiError> {
+    async fn finish(mut self, options: FinishOptions) -> Result<(FinishedFile, u64), ApiError> {
         if !self.buffer.is_empty() {
             self.flush().await?;
         }
         let file = self.file.take().expect("file present until finish");
         let bytes = file.written();
-        let finished = tokio::task::spawn_blocking(move || file.finish())
+        let finished = tokio::task::spawn_blocking(move || file.finish_with(options))
             .await
             .map_err(join_error)??;
         Ok((finished, bytes))
@@ -819,6 +1165,8 @@ impl Saver {
 struct SavedFile {
     name: String,
     bytes: u64,
+    /// The PC already had this exact file; no new copy was made.
+    duplicate: bool,
 }
 
 #[derive(Serialize)]
@@ -829,12 +1177,12 @@ struct UploadResponse {
 
 /// Announces a saved file. In lab mode it is also inspected, recorded and
 /// offered back for download (`via` says which upload path delivered it).
-async fn report_saved(
+pub(crate) async fn report_saved(
     state: &Shared,
     peer: SocketAddr,
     finished: FinishedFile,
     bytes: u64,
-    started: Instant,
+    seconds: f64,
     via: &'static str,
     headers: &HeaderMap,
 ) -> SavedFile {
@@ -843,10 +1191,11 @@ async fn report_saved(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let seconds = started.elapsed().as_secs_f64();
+    let duplicate = finished.duplicate;
     state.handler.on_event(BridgeEvent::FileSaved {
         peer,
         dangerous: is_potentially_dangerous(&name),
+        duplicate,
         path: finished.path.clone(),
         bytes,
         seconds,
@@ -855,7 +1204,11 @@ async fn report_saved(
     if state.lab.is_some() {
         lab::record_upload(state, peer, finished.path, bytes, seconds, via, headers).await;
     }
-    SavedFile { name, bytes }
+    SavedFile {
+        name,
+        bytes,
+        duplicate,
+    }
 }
 
 fn content_length(headers: &HeaderMap) -> Option<u64> {
@@ -879,6 +1232,8 @@ async fn upload_raw(
     if size.is_some_and(|s| s > MAX_UPLOAD) {
         return Err(ApiError::TooLarge);
     }
+    // Without a length, at least refuse when the reserve is already used up.
+    check_space(&state, size.unwrap_or(1))?;
     confirm(
         &state,
         UploadRequest {
@@ -903,17 +1258,20 @@ async fn upload_raw(
             let chunk = chunk.map_err(|e| ApiError::BadRequest(format!("upload terputus: {e}")))?;
             saver.push(&chunk).await?;
         }
-        saver.finish().await
+        saver.finish(finish_options(&headers)).await
     }
     .await;
 
     match result {
-        Ok((finished, bytes)) => Ok(Json(UploadResponse {
-            saved: vec![
-                report_saved(&state, peer, finished, bytes, started, "raw", &headers).await,
-            ],
-            texts: 0,
-        })),
+        Ok((finished, bytes)) => {
+            let seconds = started.elapsed().as_secs_f64();
+            Ok(Json(UploadResponse {
+                saved: vec![
+                    report_saved(&state, peer, finished, bytes, seconds, "raw", &headers).await,
+                ],
+                texts: 0,
+            }))
+        }
         Err(e) => {
             state.handler.on_event(BridgeEvent::UploadFailed {
                 peer,
@@ -935,6 +1293,8 @@ async fn upload_multipart(
     mut multipart: Multipart,
 ) -> Result<Json<UploadResponse>, ApiError> {
     authorize(&state, &headers, peer)?;
+    // The length includes form overhead, which makes this check a little strict.
+    check_space(&state, content_length(&headers).unwrap_or(1))?;
     confirm(
         &state,
         UploadRequest {
@@ -972,7 +1332,7 @@ async fn upload_multipart(
                 {
                     saver.push(&chunk).await?;
                 }
-                saver.finish().await
+                saver.finish(finish_options(&headers)).await
             }
             .await;
             match result {
@@ -982,7 +1342,7 @@ async fn upload_multipart(
                         peer,
                         finished,
                         bytes,
-                        started,
+                        started.elapsed().as_secs_f64(),
                         "multipart",
                         &headers,
                     )

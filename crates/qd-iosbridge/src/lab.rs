@@ -771,7 +771,8 @@ async fn write_chunk(
         let finished = tokio::task::spawn_blocking(move || file.finish())
             .await
             .map_err(join_error)??;
-        let saved = report_saved(&state, peer, finished, written, started, "chunk", &headers).await;
+        let seconds = started.elapsed().as_secs_f64();
+        let saved = report_saved(&state, peer, finished, written, seconds, "chunk", &headers).await;
         let body = json!({ "done": true, "name": saved.name, "bytes": saved.bytes });
         return Ok(Json(body).into_response());
     }

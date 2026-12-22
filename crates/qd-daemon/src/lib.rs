@@ -111,6 +111,7 @@ impl Daemon {
         );
         bridge_config.bind_addr = SocketAddr::new(config.bind, config.iphone_port);
         bridge_config.confirm_uploads = config.confirm_uploads;
+        bridge_config.keep_free = config.keep_free_bytes();
         if !config.mdns {
             bridge_config.hostname = None;
         }
@@ -129,6 +130,7 @@ impl Daemon {
                 ReceiverConfig::new(config.device_name.clone(), config.download_dir.clone());
             receiver_config.bind_addr = SocketAddr::new(config.bind, 0);
             receiver_config.advertise = config.mdns;
+            receiver_config.keep_free = config.keep_free_bytes();
             // Hidden until the configured visibility is applied below.
             receiver_config.visible = false;
             let receiver = Receiver::bind(receiver_config)
@@ -656,9 +658,30 @@ impl BridgeHandler for IphoneEvents {
                 peer,
                 path,
                 bytes,
+                duplicate: true,
+                ..
+            } => self.hub.emit(
+                channel,
+                "file-duplicate",
+                format!(
+                    "sudah ada, tidak disimpan lagi: {} ({})",
+                    path.display(),
+                    human_size(bytes)
+                ),
+                Details {
+                    peer: Some(peer.ip().to_string()),
+                    path: Some(path),
+                    ..Details::default()
+                },
+            ),
+            BridgeEvent::FileSaved {
+                peer,
+                path,
+                bytes,
                 seconds,
                 dangerous,
                 motw_error,
+                ..
             } => self.hub.emit(
                 channel,
                 "file-saved",

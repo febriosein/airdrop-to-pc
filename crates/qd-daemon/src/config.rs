@@ -8,7 +8,8 @@ use qd_ipc::VisibilityMode;
 use serde::{Deserialize, Serialize};
 
 const HEADER: &str = "# Pengaturan QuickDrop. Perubahan berlaku setelah daemon dijalankan ulang.\n\
-                      # visibility: \"off\", \"ten-minutes\", atau \"always\" (Quick Share saat daemon mulai).\n\n";
+                      # visibility: \"off\", \"ten-minutes\", atau \"always\" (Quick Share saat daemon mulai).\n\
+                      # keep_free_mb: ruang disk (MB) yang tidak boleh dipakai kiriman masuk.\n\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +26,9 @@ pub struct DaemonConfig {
     pub iphone_port: u16,
     /// Ask before accepting each upload from a paired iPhone.
     pub confirm_uploads: bool,
+    /// Free space (MB) to leave alone on the download folder's drive.
+    /// Transfers that would cut into it are refused.
+    pub keep_free_mb: u64,
     /// Advertise over mDNS. Tests turn it off.
     #[serde(skip)]
     pub mdns: bool,
@@ -49,6 +53,7 @@ impl Default for DaemonConfig {
             visibility: VisibilityMode::Off,
             iphone_port: qd_iosbridge::DEFAULT_PORT,
             confirm_uploads: false,
+            keep_free_mb: 1024,
             mdns: true,
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         }
@@ -73,6 +78,11 @@ impl DaemonConfig {
             }
             Err(e) => Err(format!("gagal membaca {}: {e}", path.display())),
         }
+    }
+
+    /// [`DaemonConfig::keep_free_mb`] in bytes.
+    pub fn keep_free_bytes(&self) -> u64 {
+        self.keep_free_mb.saturating_mul(1024 * 1024)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

@@ -57,6 +57,8 @@ pub struct SendReport {
     /// PIN computed on this side; must match the receiver's.
     pub pin: String,
     pub accepted: bool,
+    /// The receiver refused because its disk is too full.
+    pub not_enough_space: bool,
 }
 
 struct Link {
@@ -239,24 +241,24 @@ pub async fn send_to(
     }))
     .await?;
 
-    let accepted = loop {
+    let status = loop {
         let frame = match link.recv_sharing(CONSENT_WAIT).await {
             Ok(frame) => frame,
-            Err(SessionError::PeerCancelled) => break false,
+            Err(SessionError::PeerCancelled) => break ShareStatus::Reject,
             Err(e) => return Err(e),
         };
         if frame.r#type() == ShareType::Response {
-            let status = frame
+            break frame
                 .connection_response
                 .map(|r| r.status())
                 .unwrap_or(ShareStatus::Unknown);
-            break status == ShareStatus::Accept;
         }
     };
-    if !accepted {
+    if status != ShareStatus::Accept {
         return Ok(SendReport {
             pin,
             accepted: false,
+            not_enough_space: status == ShareStatus::NotEnoughSpace,
         });
     }
 
@@ -291,5 +293,6 @@ pub async fn send_to(
     Ok(SendReport {
         pin,
         accepted: true,
+        not_enough_space: false,
     })
 }

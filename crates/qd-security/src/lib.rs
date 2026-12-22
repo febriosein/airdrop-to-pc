@@ -10,8 +10,10 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// Longest file name (in characters) we produce. Leaves room for the folder path.
 pub const MAX_NAME_CHARS: usize = 200;
@@ -230,6 +232,11 @@ pub enum SinkError {
     TooLarge {
         announced: u64,
     },
+    /// The volume does not have room for the file.
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
     /// The transfer ended before all announced bytes arrived.
     Incomplete {
         announced: u64,
@@ -256,6 +263,12 @@ impl fmt::Display for SinkError {
             } => {
                 write!(f, "file incomplete: {received} of {announced} bytes")
             }
+            Self::NoSpace { needed, available } => {
+                write!(
+                    f,
+                    "not enough disk space: {needed} bytes needed, {available} available"
+                )
+            }
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
@@ -276,12 +289,163 @@ impl From<io::Error> for SinkError {
     }
 }
 
+/// Bytes the current user can still write on the volume that holds `dir`.
+/// `dir` need not exist yet; the nearest existing parent is asked.
+pub fn available_space(dir: &Path) -> io::Result<u64> {
+    let mut probe = dir;
+    loop {
+        if probe.exists() {
+            return fs4::available_space(probe);
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => return fs4::available_space(Path::new(".")),
+        }
+    }
+}
+
+/// Fails with [`SinkError::NoSpace`] unless `needed` bytes fit on the volume
+/// that holds `dir` while leaving `keep_free` bytes unused.
+///
+/// This is an early, friendly check: it lets a transfer be refused before a
+/// byte is sent. If the free space cannot be read (some network shares), the
+/// check passes and a full disk shows up as a write error instead.
+pub fn ensure_space(dir: &Path, needed: u64, keep_free: u64) -> Result<(), SinkError> {
+    let Ok(available) = available_space(dir) else {
+        return Ok(());
+    };
+    if needed.saturating_add(keep_free) > available {
+        return Err(SinkError::NoSpace { needed, available });
+    }
+    Ok(())
+}
+
+/// How a finished transfer is put into the download folder.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FinishOptions {
+    /// Modification time to give the file (e.g. when a photo was taken).
+    /// Best effort: a file system that refuses it still gets the file.
+    pub modified: Option<SystemTime>,
+    /// If the folder already holds a file with the same name (or one of its
+    /// numbered copies) and exactly the same bytes, keep that one and throw
+    /// the new copy away instead of saving `name (1)`.
+    pub skip_duplicate: bool,
+}
+
+/// Numbered copies (`name (1)`, `name (2)`, ...) looked at when searching for
+/// a duplicate.
+const MAX_DUPLICATE_CANDIDATES: u32 = 100;
+
+/// Serializes the "pick a free name, then move the file there" step, so two
+/// transfers that finish together cannot pick the same name.
+static PLACEMENT: Mutex<()> = Mutex::new(());
+
+/// Moves the complete temporary file `tmp` into `dir` under a safe, free name
+/// derived from `raw_name`, and applies Mark-of-the-Web. `tmp` must be on the
+/// same volume as `dir`. With `skip_duplicate`, an identical existing file
+/// wins and `tmp` is deleted.
+pub fn place_file(
+    tmp: &Path,
+    dir: &Path,
+    raw_name: &str,
+    options: FinishOptions,
+) -> io::Result<FinishedFile> {
+    let name = sanitize_file_name(raw_name);
+    fs::create_dir_all(dir)?;
+    if options.skip_duplicate {
+        if let Some(existing) = find_duplicate(dir, &name, tmp) {
+            fs::remove_file(tmp)?;
+            return Ok(FinishedFile {
+                path: existing,
+                motw_error: None,
+                duplicate: true,
+            });
+        }
+    }
+    let final_path = {
+        let _guard = PLACEMENT.lock().unwrap_or_else(|e| e.into_inner());
+        let final_path = unique_path(dir, &name);
+        fs::rename(tmp, &final_path)?;
+        final_path
+    };
+    let motw_error = mark_of_the_web(&final_path).err();
+    // After Mark-of-the-Web: writing that stream touches the file's time.
+    if let Some(modified) = options.modified {
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&final_path)
+            .and_then(|file| file.set_modified(modified));
+    }
+    Ok(FinishedFile {
+        path: final_path,
+        motw_error,
+        duplicate: false,
+    })
+}
+
+/// The file in `dir` named `name`, or one of its numbered copies, whose
+/// content equals the file at `new`. Unreadable candidates are skipped.
+fn find_duplicate(dir: &Path, name: &str, new: &Path) -> Option<PathBuf> {
+    let size = fs::metadata(new).ok()?.len();
+    let (stem, ext) = split_extension(name);
+    for n in 0..=MAX_DUPLICATE_CANDIDATES {
+        let candidate = match (n, ext) {
+            (0, _) => dir.join(name),
+            (n, Some(ext)) => dir.join(format!("{stem} ({n}).{ext}")),
+            (n, None) => dir.join(format!("{stem} ({n})")),
+        };
+        let Ok(meta) = fs::metadata(&candidate) else {
+            // Copies are numbered without gaps; the first free name ends them.
+            return None;
+        };
+        if meta.is_file() && meta.len() == size && files_equal(&candidate, new).unwrap_or(false) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn files_equal(a: &Path, b: &Path) -> io::Result<bool> {
+    const BLOCK: usize = 256 * 1024;
+    let mut file_a = File::open(a)?;
+    let mut file_b = File::open(b)?;
+    let mut block_a = vec![0u8; BLOCK];
+    let mut block_b = vec![0u8; BLOCK];
+    loop {
+        let len_a = read_block(&mut file_a, &mut block_a)?;
+        let len_b = read_block(&mut file_b, &mut block_b)?;
+        if block_a[..len_a] != block_b[..len_b] {
+            return Ok(false);
+        }
+        if len_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Reads until `buffer` is full or the file ends.
+fn read_block(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 /// A finished file in the download folder.
 #[derive(Debug)]
 pub struct FinishedFile {
     pub path: PathBuf,
     /// Error from writing Mark-of-the-Web, if any. The file is still usable.
     pub motw_error: Option<io::Error>,
+    /// The folder already held this exact file, so no new copy was made;
+    /// `path` is the existing file.
+    pub duplicate: bool,
 }
 
 /// A file being received. Bytes go to a temporary `.qdpart` file that is
@@ -373,7 +537,13 @@ impl IncomingFile {
     /// Checks that every announced byte arrived (for exact-size files), moves
     /// the file into the download folder under a free name and applies
     /// Mark-of-the-Web.
-    pub fn finish(mut self) -> Result<FinishedFile, SinkError> {
+    pub fn finish(self) -> Result<FinishedFile, SinkError> {
+        self.finish_with(FinishOptions::default())
+    }
+
+    /// Like [`IncomingFile::finish`], with a modification time and/or
+    /// duplicate detection (see [`FinishOptions`]).
+    pub fn finish_with(mut self, options: FinishOptions) -> Result<FinishedFile, SinkError> {
         if self.exact && self.written != self.announced {
             return Err(SinkError::Incomplete {
                 announced: self.announced,
@@ -383,13 +553,7 @@ impl IncomingFile {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
-        let final_path = unique_path(&self.dir, &self.name);
-        fs::rename(&self.tmp_path, &final_path)?;
-        let motw_error = mark_of_the_web(&final_path).err();
-        Ok(FinishedFile {
-            path: final_path,
-            motw_error,
-        })
+        Ok(place_file(&self.tmp_path, &self.dir, &self.name, options)?)
     }
 }
 
@@ -548,5 +712,126 @@ mod tests {
             })
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn duplicates_are_detected_only_when_asked_and_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let send = |content: &[u8], skip_duplicate: bool| {
+            let mut file =
+                IncomingFile::create(dir.path(), "foto.jpg", content.len() as u64).unwrap();
+            file.write_chunk(0, content).unwrap();
+            file.finish_with(FinishOptions {
+                skip_duplicate,
+                ..FinishOptions::default()
+            })
+            .unwrap()
+        };
+        let name = |finished: &FinishedFile| {
+            finished
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let first = send(b"satu", true);
+        assert_eq!(
+            (name(&first).as_str(), first.duplicate),
+            ("foto.jpg", false)
+        );
+        // Same name and bytes: the existing file is kept.
+        let again = send(b"satu", true);
+        assert_eq!((name(&again).as_str(), again.duplicate), ("foto.jpg", true));
+        // Same name and size, different bytes: a numbered copy.
+        let other = send(b"dua!", true);
+        assert_eq!(
+            (name(&other).as_str(), other.duplicate),
+            ("foto (1).jpg", false)
+        );
+        // A duplicate of the numbered copy is found too.
+        let other_again = send(b"dua!", true);
+        assert_eq!(
+            (name(&other_again).as_str(), other_again.duplicate),
+            ("foto (1).jpg", true)
+        );
+        // Without the option, every transfer gets its own file.
+        let plain = send(b"satu", false);
+        assert_eq!(
+            (name(&plain).as_str(), plain.duplicate),
+            ("foto (2).jpg", false)
+        );
+
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["foto (1).jpg", "foto (2).jpg", "foto.jpg"]);
+    }
+
+    #[test]
+    fn finished_files_get_the_requested_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut file = IncomingFile::create(dir.path(), "IMG_0001.HEIC", 3).unwrap();
+        file.write_chunk(0, b"abc").unwrap();
+        let finished = file
+            .finish_with(FinishOptions {
+                modified: Some(taken),
+                ..FinishOptions::default()
+            })
+            .unwrap();
+        let modified = fs::metadata(&finished.path).unwrap().modified().unwrap();
+        let drift = modified
+            .duration_since(taken)
+            .or_else(|_| taken.duration_since(modified))
+            .unwrap();
+        // FAT keeps two-second steps; NTFS and ext4 are exact.
+        assert!(drift.as_secs() <= 2, "modified time is off by {drift:?}");
+    }
+
+    #[test]
+    fn placing_files_concurrently_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads: Vec<_> = (0..16u8)
+            .map(|i| {
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let mut file = IncomingFile::create(&dir, "sama.bin", 1).unwrap();
+                    file.write_chunk(0, &[i]).unwrap();
+                    file.finish().unwrap().path
+                })
+            })
+            .collect();
+        let mut paths: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 16, "two transfers got the same path");
+        let mut contents: Vec<u8> = paths.iter().map(|p| fs::read(p).unwrap()[0]).collect();
+        contents.sort();
+        assert_eq!(contents, (0..16u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn space_check_refuses_what_cannot_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("belum").join("ada");
+        let available = available_space(&missing).unwrap();
+        assert!(available > 0);
+        assert!(ensure_space(&missing, 1, 0).is_ok());
+        assert!(matches!(
+            ensure_space(&missing, u64::MAX, 0),
+            Err(SinkError::NoSpace {
+                needed: u64::MAX,
+                ..
+            })
+        ));
+        // The reserve counts against the request, without overflowing.
+        assert!(matches!(
+            ensure_space(&missing, 1, u64::MAX),
+            Err(SinkError::NoSpace { needed: 1, .. })
+        ));
     }
 }

@@ -108,6 +108,8 @@ label { display: block; margin: 12px 0 4px; font-size: 0.9rem; }
 
 progress { width: 100%; height: 6px; }
 
+.list li .button.small { margin-top: 0; }
+
 /* Kept in the layout (not display:none) so the label reliably opens the
    picker on older iOS Safari. */
 .visually-hidden {
@@ -118,9 +120,9 @@ progress { width: 100%; height: 6px; }
   overflow: hidden;
 }
 
-/* ---- lab page ---- */
-
 .button.small { padding: 6px 12px; font-size: 0.9rem; margin: 4px 6px 0 0; }
+
+/* ---- lab page ---- */
 
 select {
   font: inherit;

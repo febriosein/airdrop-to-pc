@@ -275,3 +275,63 @@ async fn hidden_receiver_drops_new_connections() {
     handler.wait_for_end().await;
     assert_eq!(visible_files(dir.path()), vec!["a.txt"]);
 }
+
+#[tokio::test]
+async fn transfer_that_cannot_fit_is_refused_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = TestHandler::new(true);
+    let mut config = ReceiverConfig::new("PC Uji", dir.path());
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    config.advertise = false;
+    // A reserve nobody can satisfy stands in for a full disk.
+    config.keep_free = u64::MAX;
+    let receiver = Receiver::bind(config).await.unwrap();
+    let addr = receiver.local_addr().unwrap();
+    tokio::spawn(receiver.run(handler.clone()));
+
+    let report = send_to(
+        addr,
+        "Pixel Uji",
+        vec![OutgoingFile::new("video.mp4", vec![9u8; 3 * 1024 * 1024])],
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(!report.accepted);
+    assert!(report.not_enough_space);
+
+    let end = handler.wait_for_end().await;
+    match end {
+        ReceiverEvent::Failed { error, .. } => {
+            assert!(error.contains("ruang disk tidak cukup"), "{error}");
+            assert!(error.contains("3.0 MB"), "{error}");
+        }
+        other => panic!("ended with {other:?}"),
+    }
+    assert!(
+        handler.requests.lock().unwrap().is_empty(),
+        "the user must not be asked about a transfer that cannot fit"
+    );
+    assert!(visible_files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn text_only_transfers_need_no_disk_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = TestHandler::new(true);
+    let mut config = ReceiverConfig::new("PC Uji", dir.path());
+    config.bind_addr = "127.0.0.1:0".parse().unwrap();
+    config.advertise = false;
+    config.keep_free = 0;
+    let receiver = Receiver::bind(config).await.unwrap();
+    let addr = receiver.local_addr().unwrap();
+    tokio::spawn(receiver.run(handler.clone()));
+
+    let report = send_to(addr, "Pixel Uji", vec![], vec!["halo".to_string()])
+        .await
+        .unwrap();
+    assert!(report.accepted);
+    assert!(!report.not_enough_space);
+    let end = handler.wait_for_end().await;
+    assert!(matches!(end, ReceiverEvent::Completed { .. }), "{end:?}");
+}

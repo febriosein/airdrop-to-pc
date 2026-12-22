@@ -67,6 +67,8 @@ const MAX_OPEN_BYTE_PAYLOADS: usize = 16;
 const MAX_ITEMS: usize = 1000;
 /// Largest single file accepted (1 TiB).
 const MAX_FILE_SIZE: u64 = 1 << 40;
+/// Free space left alone on the download folder's volume by default.
+pub const DEFAULT_KEEP_FREE: u64 = 1024 * 1024 * 1024;
 /// Emit progress at most once per this many bytes.
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
@@ -88,6 +90,9 @@ pub struct ReceiverConfig {
     pub advertise_ip: Option<IpAddr>,
     /// Most connections handled at the same time.
     pub max_connections: usize,
+    /// Free space to leave alone on the download folder's volume. A transfer
+    /// that would cut into it is refused before the user is asked.
+    pub keep_free: u64,
     /// Start visible (advertised and accepting connections). Change it later
     /// through [`ReceiverControl`].
     pub visible: bool,
@@ -104,6 +109,7 @@ impl ReceiverConfig {
             advertise: true,
             advertise_ip: None,
             max_connections: 4,
+            keep_free: DEFAULT_KEEP_FREE,
             visible: true,
         }
     }
@@ -350,6 +356,14 @@ impl Receiver {
                 let event = match handle_connection(stream, peer, &shared).await {
                     Ok(Outcome::Completed) => ReceiverEvent::Completed { peer },
                     Ok(Outcome::Declined) => ReceiverEvent::Declined { peer },
+                    Ok(Outcome::NoSpace { needed, available }) => ReceiverEvent::Failed {
+                        peer,
+                        error: format!(
+                            "ruang disk tidak cukup: butuh {}, tersedia {}",
+                            megabytes(needed),
+                            megabytes(available)
+                        ),
+                    },
                     Err(e) => ReceiverEvent::Failed {
                         peer,
                         error: e.to_string(),
@@ -391,6 +405,11 @@ where
 enum Outcome {
     Completed,
     Declined,
+    /// Refused because the download folder's volume is too full.
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
 }
 
 async fn read_pre_auth(rd: &mut BoxRead, stage: &'static str) -> Result<Vec<u8>, SessionError> {
@@ -545,6 +564,10 @@ struct Session<'a> {
 }
 
 /// Runs blocking disk work off the async threads.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SessionError> {
@@ -571,7 +594,7 @@ impl Session<'_> {
         let reader = tokio::spawn(reader_task(rd, tx));
         let result = self.drive(&mut rx).await;
 
-        if let Ok(Outcome::Completed | Outcome::Declined) = result {
+        if result.is_ok() {
             // Let the peer read our last frames and close first; dropping a
             // socket with unread data would reset the connection.
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.wr).await;
@@ -970,6 +993,18 @@ impl Session<'_> {
             .await?;
             self.send_offline(frames::disconnection()).await?;
             return Ok(Step::Done(Outcome::Declined));
+        }
+
+        // Refuse what cannot fit before bothering the user with it.
+        let needed = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
+        let dir = self.shared.config.download_dir.clone();
+        let keep_free = self.shared.config.keep_free;
+        let space = blocking(move || qd_security::ensure_space(&dir, needed, keep_free)).await?;
+        if let Err(SinkError::NoSpace { needed, available }) = space {
+            self.send_sharing(frames::sharing_response(ShareStatus::NotEnoughSpace))
+                .await?;
+            self.send_offline(frames::disconnection()).await?;
+            return Ok(Step::Done(Outcome::NoSpace { needed, available }));
         }
 
         self.remaining = files.len() + texts.len();

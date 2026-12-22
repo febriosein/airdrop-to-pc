@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fs4 = "1.1.1"
 rand = "0.8"
 
 [dev-dependencies]

@@ -161,17 +161,31 @@ impl BridgeHandler for CliBridgeHandler {
                 peer,
                 path,
                 bytes,
+                duplicate: true,
+                ..
+            } => println!(
+                "[{peer}] sudah ada, tidak disimpan lagi: {} ({})",
+                path.display(),
+                human_size(bytes)
+            ),
+            BridgeEvent::FileSaved {
+                peer,
+                path,
+                bytes,
                 seconds,
                 dangerous,
                 motw_error,
+                ..
             } => {
-                let rate = if seconds > 0.0 {
-                    format!("{}/s", human_size((bytes as f64 / seconds) as u64))
+                // Zero means unknown: the upload was begun before a restart.
+                let timing = if seconds > 0.0 {
+                    let rate = human_size((bytes as f64 / seconds) as u64);
+                    format!(", {seconds:.1} dtk, {rate}/s")
                 } else {
-                    "-".into()
+                    String::new()
                 };
                 println!(
-                    "[{peer}] tersimpan: {} ({}, {seconds:.1} dtk, {rate})",
+                    "[{peer}] tersimpan: {} ({}{timing})",
                     path.display(),
                     human_size(bytes)
                 );
