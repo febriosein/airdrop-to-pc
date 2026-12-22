@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Versi | 1.1 (22 Desember 2026): unggahan yang bisa dilanjutkan, cek ruang disk, pemeriksaan `Host` |
-| Mencakup | Kode di repo saat ini: penerima Quick Share, jembatan iPhone (termasuk unggahan yang bisa dilanjutkan), pairing, daemon dan saluran kendalinya, penanganan file, mode lab |
+| Versi | 1.2 (22 Desember 2026): kiriman v2 (daftar yang menunggu kabar, konfirmasi, arsip zip) |
+| Mencakup | Kode di repo saat ini: penerima Quick Share, jembatan iPhone (termasuk unggahan yang bisa dilanjutkan dan kiriman v2), pairing, daemon dan saluran kendalinya, penanganan file, mode lab |
 | Belum mencakup | Aplikasi tray, installer dan pembaruan otomatis, mode langsung (hotspot), HTTPS lokal, pengirim Quick Share. Ditambahkan saat bagian itu dibangun |
 | Status | Tinjauan sendiri. **Belum ada tinjauan pihak luar, dan belum ada alur yang diuji dengan ponsel sungguhan** |
 
@@ -80,7 +80,11 @@ Kolom "Sisa risiko" memuat hal yang **belum** tertutup.
 | P3 menimbun unggahan setengah jadi | Paling banyak 16 per perangkat dan 64 seluruhnya; yang ditinggal 24 jam dihapus | Ruang yang dijanjikan ke unggahan terbengkalai tertahan sampai 24 jam |
 | P3 membaca atau mengganggu unggahan perangkat lain | Nomor unggahan acak 128-bit, dan hanya perangkat yang memulainya yang bisa melihat, melanjutkan, atau membatalkannya | Dengan token bersama (`qd bridge`) semua ponsel dianggap satu perangkat |
 | PC mati di tengah unggahan, atau catatan unggahan di disk rusak | Hanya byte yang sudah disinkronkan ke disk yang dipercaya; nama dari catatan disanitasi ulang; catatan yang tidak terbaca dihapus, bukan menghentikan layanan | — |
-| P1 menebak tautan unduhan | Kunci acak 128-bit per file, hanya terlihat oleh pemanggil yang terautentikasi; kiriman kedaluwarsa | Tautan itu sendiri tidak butuh token: siapa pun yang melihatnya di jaringan bisa mengunduh selama masih berlaku |
+| P1 menebak tautan unduhan | Kunci acak 128-bit per file dan per arsip zip, hanya terlihat oleh pemanggil yang terautentikasi; kiriman kedaluwarsa | Tautan itu sendiri tidak butuh token: siapa pun yang melihatnya di jaringan bisa mengunduh selama masih berlaku |
+| P3 menahan banyak permintaan yang menunggu kabar (*long-poll*) | Paling lama 30 detik per permintaan; paling banyak 32 yang menunggu, 4 per alamat; selebihnya dijawab seketika; tempat kembali begitu ponsel memutus koneksi | Ponsel di balik satu alamat (NAT) berbagi 4 tempat. Permintaan yang dijawab seketika belum dibatasi lajunya |
+| P3 mengaku kiriman sudah tersimpan | Hanya perangkat terautentikasi yang bisa mengonfirmasi; nama perangkatnya tercatat di aktivitas; file tetap bisa diunduh sampai kiriman kedaluwarsa atau ditarik | Status "tersimpan" adalah pernyataan ponsel, bukan bukti. Status berlaku untuk semua perangkat, jadi satu ponsel bisa menandai selesai kiriman yang dimaksudkan untuk ponsel lain |
+| File berubah di PC selagi arsip zip dikirim | Checksum dihitung sebelum dikirim dan dicek lagi saat dikirim; bila tidak cocok, respons diputus sebelum panjang yang diumumkan | — |
+| P3 memicu banyak unduhan arsip sekaligus | Arsip tidak pernah ditulis ke disk; checksum tiap file dihitung sekali lalu disimpan; sekitar 4 MiB tertahan di memori per unduhan | **Belum ada batas jumlah unduhan bersamaan**: tiap unduhan membaca disk |
 
 ### 3.3 Pairing
 

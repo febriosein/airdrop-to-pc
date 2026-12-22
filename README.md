@@ -50,11 +50,11 @@ Lalu kendalikan dari terminal lain dengan `target\release\qd.exe`:
 
 | Perintah | Guna |
 |---|---|
-| `qd status` | Keadaan daemon |
+| `qd status` | Keadaan daemon, termasuk berapa halaman QuickDrop yang sedang terbuka di iPhone |
 | `qd pair` | QR sekali pakai untuk menghubungkan iPhone (berlaku 5 menit) |
 | `qd devices` | iPhone yang terhubung; `--revoke <n>` untuk mencabut satu perangkat |
 | `qd push <file>` | Tawarkan file ke iPhone (PC → iPhone) |
-| `qd drops` | Kiriman aktif; `--remove <n>` untuk menarik |
+| `qd drops` | Kiriman aktif dan statusnya (menunggu, diunduh sebagian, sudah diunduh); `--remove <n>` untuk menarik |
 | `qd visibility 10min` | Buat PC terlihat di Quick Share Android (`off`, `10min`, `always`) |
 | `qd pending`, `qd accept <n>`, `qd reject <n>` | Transfer yang menunggu jawaban |
 | `qd activity --follow` | Riwayat dan kejadian baru |
@@ -64,7 +64,9 @@ Pengaturan ada di `%APPDATA%\QuickDrop\config.toml`. Quick Share tersembunyi sec
 
 Dari halaman web, file dikirim per potongan: kalau koneksi terputus (layar terkunci, Wi-Fi berpindah, PC dimulai ulang), unggahan dilanjutkan dari posisi terakhir saat halaman dibuka lagi (sudah diuji di browser desktop, belum di Safari iPhone). File yang persis sama tidak disimpan dua kali, dan kiriman yang tidak muat di disk ditolak sejak awal (`keep_free_mb` di pengaturan, default 1024).
 
-Rancangan dan keamanannya: [ADR 0004 (daemon)](docs/adr/0004-daemon-dan-ipc.md), [ADR 0005 (pairing)](docs/adr/0005-pairing-per-perangkat.md), [ADR 0006 (unggahan)](docs/adr/0006-unggahan-resumable.md), [threat model](docs/threat-model.md).
+Ke arah sebaliknya, kiriman dari `qd push` muncul sendiri di halaman yang sedang terbuka di iPhone, tanpa memuat ulang, dan `qd push` memberi tahu bila ada halaman yang terbuka. Kiriman berisi beberapa file bisa diambil sekaligus lewat "Unduh semua (.zip)"; arsipnya dialirkan langsung, tanpa file sementara di PC. Kiriman dianggap selesai setelah semua filenya terkirim utuh. Status "tersimpan di <nama iPhone>" baru muncul bila ponsel mengonfirmasi lewat API (tugas Pintasan "Ambil dari PC", yang belum dirilis). Semua ini sudah diuji di browser desktop, belum di Safari iPhone.
+
+Rancangan dan keamanannya: [ADR 0004 (daemon)](docs/adr/0004-daemon-dan-ipc.md), [ADR 0005 (pairing)](docs/adr/0005-pairing-per-perangkat.md), [ADR 0006 (unggahan)](docs/adr/0006-unggahan-resumable.md), [ADR 0007 (kiriman dan zip)](docs/adr/0007-kiriman-v2-dan-zip.md), [threat model](docs/threat-model.md).
 
 ## Menerima file dari Android (tanpa daemon)
 

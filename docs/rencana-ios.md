@@ -252,10 +252,10 @@ Semua permintaan memakai `Authorization: Bearer <token perangkat>`, kecuali yang
 | `DELETE /api/v2/uploads/{id}` | Batalkan | File sementara dihapus |
 | `POST /api/v2/text` | Teks atau tautan | |
 | `GET`/`POST /api/v2/clipboard` | Baca/tulis clipboard PC (teks) | Butuh izin per perangkat; PC menampilkan notifikasi setiap dibaca |
-| `GET /api/v2/drops?state=pending&wait=25` | Daftar kiriman; `wait` = *long-poll* | Mengembalikan item: nama, ukuran, tipe, jenis (foto/video/file/teks/tautan), tautan unduh, thumbnail |
+| `GET /api/v2/drops?state=pending&wait=25&since=<cursor>` | Daftar kiriman; `wait` = *long-poll* | Mengembalikan `cursor` dan tiap kiriman: status (`pending`/`partial`/`done`), item (nama, ukuran, tipe, jenis foto/video/audio/file, tautan unduh, sudah diunduh atau belum), `zip_url` bila lebih dari satu item. Dengan `since`, jawaban ditahan sampai ada perubahan; tanpa `since`, sampai daftar tidak kosong. `wait` paling lama 30 dtk. Thumbnail belum |
 | `GET /d/{kunci}/{nama}` | Unduh item | Mendukung **Range** (lanjutkan unduhan, pratinjau video). Kunci acak per item, tanpa header |
-| `GET /d/{kunci}/semua.zip` | Semua item sebagai satu zip tanpa kompresi | Dialirkan langsung, tidak dibuat di disk |
-| `POST /api/v2/drops/{id}/ack` | Lapor item yang sudah tersimpan | Memicu notifikasi "Terkirim ✓" di PC |
+| `GET /d/{kunci-arsip}/kiriman-{id}.zip` | Semua item sebagai satu zip tanpa kompresi | Alamatnya diambil dari `zip_url`. Dialirkan langsung, tidak dibuat di disk; `Content-Length` pasti; belum mendukung Range ([ADR 0007](adr/0007-kiriman-v2-dan-zip.md)) |
+| `POST /api/v2/drops/{id}/ack` | Lapor kiriman sudah tersimpan | Per kiriman (bukan per item), boleh diulang. PC mencatat "tersimpan di <nama perangkat>" |
 | `GET /api/v2/shortcut/manifest` | Versi Pintasan terbaru + tautan iCloud | Untuk pemberitahuan pembaruan |
 
 **Aturan kontrak:**
@@ -619,8 +619,8 @@ Sama dengan Fase 1 di [rencana-berikutnya.md](rencana-berikutnya.md): daemon, IP
 |---|---|---|
 | 2.1 | Pairing sekali pakai + token per perangkat | ✅ Selesai ([ADR 0005](adr/0005-pairing-per-perangkat.md)) |
 | 2.2 | Unggahan resumable | ✅ Selesai ([ADR 0006](adr/0006-unggahan-resumable.md)). Uji acak (potongan acak, koneksi diputus, jembatan dimulai ulang) lulus; di browser desktop, unggahan 400 MB selamat dari jembatan yang dimatikan paksa. Belum diuji di Safari iOS |
-| 2.3 | Kiriman: daftar, *long-poll*, ack | ⚪ Belum. Kiriman masih lewat `/api/v1/outbox` |
-| 2.4 | Unduhan dengan Range + zip mengalir | 🟡 Range selesai (fase I-0). Zip belum |
+| 2.3 | Kiriman: daftar, *long-poll*, ack | ✅ Selesai ([ADR 0007](adr/0007-kiriman-v2-dan-zip.md)). `GET /api/v2/drops` dengan `wait`/`since`, `POST …/ack`, kiriman kedaluwarsa hilang dari daftar. Halaman web memperbarui daftarnya sendiri; `qd status` menunjukkan jumlah halaman yang terbuka. Ack masih per kiriman, belum per item. Belum diuji di Safari iOS |
+| 2.4 | Unduhan dengan Range + zip mengalir | ✅ Selesai. Zip tanpa kompresi, ZIP64 bila perlu, dialirkan tanpa file sementara; terbaca oleh libarchive (`tar` Windows) dan .NET, termasuk arsip 5,9 GB. Zip sendiri belum mendukung Range. Belum diuji di aplikasi File iOS |
 | 2.5 | Thumbnail | ⚪ Belum |
 | 2.6 | Penamaan, waktu file, duplikat, ruang disk, kuota | 🟡 Waktu file, deteksi duplikat, dan cek ruang disk (507) selesai, juga untuk Quick Share. Kuota byte per perangkat belum |
 | 2.7 | Pemeriksaan `Host`, format galat seragam, alias v1 | ✅ Selesai. `/api/v2/hello`, `/items`, `/text`, `/uploads`; `/api/v1` tetap dengan format galat lamanya. Uji kontrak yang meniru Pintasan menunggu Pintasan pertama dirilis |
