@@ -82,7 +82,9 @@
   async function api(path, options) {
     const opts = options || {};
     const headers = Object.assign({ Authorization: authHeader }, opts.headers || {});
-    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    // Never through the browser's cache: it would make a request wait for an
+    // identical one that is still open, such as another tab's wait for news.
+    const res = await fetch(path, Object.assign({ cache: 'no-store' }, opts, { headers }));
     if (res.status === 401) {
       localStorage.removeItem(TOKEN_KEY);
       throw new Error('Token ditolak. Pindai ulang QR di PC.');
@@ -470,37 +472,133 @@
     }
   });
 
-  async function loadOutbox() {
-    const list = $('outbox');
-    try {
-      const data = await (await api('/api/v1/outbox')).json();
-      list.replaceChildren();
-      if (data.files.length === 0) {
-        const li = document.createElement('li');
-        li.className = 'muted';
-        li.textContent = 'Tidak ada file yang dibagikan PC.';
-        list.append(li);
-        return;
+  // ---- drops from the PC -------------------------------------------------
+  //
+  // The list keeps itself up to date: each request waits at the PC until
+  // something changes (a new drop, one withdrawn, a file fetched) or about
+  // half a minute has passed. Nothing is asked while the page is hidden.
+
+  const DROP_STATES = { pending: 'baru', partial: 'sebagian diunduh', done: 'sudah diunduh' };
+  const DROP_WAIT = 25;
+  // An answer this late means the connection died without saying so.
+  const DROP_TIMEOUT_MS = (DROP_WAIT + 15) * 1000;
+  // How long to leave the PC alone after it answered "nothing new" at once:
+  // it does that when it has no place left to keep this request waiting.
+  const DROP_IDLE_MS = 5000;
+  // Longest pause between attempts while the PC cannot be reached.
+  const DROP_RETRY_MS = 5000;
+  let dropsCursor = null;
+  let dropsRequest = null;
+  let dropsWake = null;
+
+  function downloadLink(url, name, text) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', name);
+    link.textContent = text;
+    return link;
+  }
+
+  function dropsNote(text) {
+    const note = document.createElement('p');
+    note.className = 'muted';
+    note.textContent = text;
+    $('outbox').replaceChildren(note);
+  }
+
+  function renderDrops(drops) {
+    if (drops.length === 0) {
+      dropsNote('Belum ada kiriman dari PC. Kiriman baru muncul sendiri di sini.');
+      return;
+    }
+    const groups = drops.map((drop) => {
+      const group = document.createElement('div');
+      group.className = 'drop' + (drop.state === 'done' ? ' done' : '');
+      if (drop.items.length > 1) {
+        const head = document.createElement('div');
+        head.className = 'drop-head';
+        const title = document.createElement('span');
+        title.textContent = drop.items.length + ' file · ' + formatSize(drop.size);
+        const state = document.createElement('span');
+        state.className = 'muted';
+        state.textContent = DROP_STATES[drop.state] || '';
+        head.append(title, state);
+        group.append(head);
       }
-      for (const file of data.files) {
+      const list = document.createElement('ul');
+      list.className = 'list';
+      for (const item of drop.items) {
         const li = document.createElement('li');
-        const link = document.createElement('a');
-        link.href = file.url;
-        link.setAttribute('download', file.name);
-        link.textContent = file.name;
+        if (item.fetched) li.className = 'ok';
         const size = document.createElement('span');
         size.className = 'muted';
-        size.textContent = formatSize(file.size);
-        li.append(link, size);
+        size.textContent = formatSize(item.size) + (item.fetched ? ' · sudah diunduh' : '');
+        li.append(downloadLink(item.url, item.name, item.name), size);
         list.append(li);
       }
-    } catch (e) {
-      list.replaceChildren();
-      showError(e.message);
+      group.append(list);
+      if (drop.zip_url) {
+        const zip = downloadLink(drop.zip_url, 'kiriman-' + drop.id + '.zip', 'Unduh semua (.zip)');
+        zip.className = 'button small';
+        group.append(zip);
+      }
+      return group;
+    });
+    $('outbox').replaceChildren(...groups);
+  }
+
+  async function watchDrops() {
+    let failures = 0;
+    for (;;) {
+      // While hidden this only returns once the page is shown again.
+      if (document.hidden) { await pause(0); continue; }
+      const request = new AbortController();
+      let timedOut = false;
+      const watchdog = setTimeout(() => { timedOut = true; request.abort(); }, DROP_TIMEOUT_MS);
+      dropsRequest = request;
+      let stale = false;
+      let idle = false;
+      const asked = Date.now();
+      try {
+        const news = dropsCursor === null ? '' : '&wait=' + DROP_WAIT + '&since=' + dropsCursor;
+        const res = await api('/api/v2/drops?state=all' + news, { signal: request.signal });
+        const data = await res.json();
+        idle = dropsCursor !== null && data.cursor === dropsCursor && Date.now() - asked < DROP_IDLE_MS;
+        dropsCursor = data.cursor;
+        renderDrops(data.drops);
+        failures = 0;
+      } catch (e) {
+        // The token is gone: asking again cannot help.
+        if (!localStorage.getItem(TOKEN_KEY)) { showError(e.message); return; }
+        // Stopped on purpose: the page was hidden, or a reload was asked for.
+        stale = request.signal.aborted && !timedOut;
+        if (!stale) {
+          failures += 1;
+          if (dropsCursor === null || failures > 1) dropsNote('PC tidak bisa dihubungi. Mencoba lagi…');
+          dropsCursor = null;
+        }
+      } finally {
+        clearTimeout(watchdog);
+        dropsRequest = null;
+      }
+      if (idle || (failures > 0 && !stale)) {
+        const delay = idle ? DROP_IDLE_MS : Math.min(1000 * Math.pow(2, failures - 1), DROP_RETRY_MS);
+        await Promise.race([pause(delay), new Promise((resolve) => { dropsWake = resolve; })]);
+        dropsWake = null;
+      }
     }
   }
 
-  $('refresh').addEventListener('click', loadOutbox);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && dropsRequest) dropsRequest.abort();
+  });
+
+  // Asks afresh right now, whatever the loop was doing.
+  $('refresh').addEventListener('click', () => {
+    dropsCursor = null;
+    if (dropsRequest) dropsRequest.abort();
+    if (dropsWake) dropsWake();
+  });
 
   $('copy-auth').addEventListener('click', () => {
     // navigator.clipboard needs HTTPS; fall back to selecting the field.
@@ -528,7 +626,7 @@
       $('shortcut-url').value = base + '/api/v1/upload';
       $('shortcut-auth').value = authHeader;
       $('app').hidden = false;
-      loadOutbox();
+      watchDrops();
     } catch (e) {
       $('device').textContent = '';
       showError(e.message);

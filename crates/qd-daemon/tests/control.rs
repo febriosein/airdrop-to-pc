@@ -190,6 +190,7 @@ async fn status_and_pairing_details() {
     assert_eq!(status.iphone.local_url, None, "mDNS is off in tests");
     assert_eq!(status.pending_requests, 0);
     assert_eq!(status.active_drops, 0);
+    assert_eq!(status.open_pages, 0);
 
     assert_eq!(status.paired_devices, 0);
     assert_eq!(status.pairing_seconds_left, None);

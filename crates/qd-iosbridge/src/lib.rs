@@ -15,11 +15,13 @@
 //! the iOS spikes in docs/rencana-ios.md §16. They are not part of the API.
 
 mod devices;
+mod drops;
 mod lab;
 pub mod mdns;
 mod outbox;
 pub mod range;
 mod uploads;
+mod zip;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -53,7 +55,7 @@ pub use devices::{DeviceInfo, MAX_DEVICES};
 use devices::{DeviceStore, RedeemError};
 pub use mdns::hostname_for;
 use outbox::Outbox;
-pub use outbox::{DropInfo, DropItem};
+pub use outbox::{DropInfo, DropItem, DropState};
 use range::{ByteRange, parse_range};
 use uploads::UploadStore;
 pub use uploads::{CHUNK_SIZE as UPLOAD_CHUNK_SIZE, PARTIAL_DIR};
@@ -216,9 +218,16 @@ pub enum BridgeEvent {
         id: u64,
         name: String,
     },
-    /// Every file of a drop has been downloaded in full at least once.
+    /// Every file of a drop has been sent in full at least once.
     DropFetched {
         id: u64,
+    },
+    /// A phone said it saved the drop.
+    DropConfirmed {
+        peer: SocketAddr,
+        id: u64,
+        /// Name of the paired device, if it is one.
+        device: Option<String>,
     },
     /// A result recorded by the lab page or a lab probe.
     LabReport {
@@ -251,6 +260,8 @@ struct AppState {
     handler: Arc<dyn BridgeHandler>,
     /// Files the phone may download.
     outbox: Mutex<Outbox>,
+    /// Requests for the list of drops that are waiting for news.
+    waiters: drops::Waiters,
     /// Paired devices, when per-device pairing is on.
     devices: Option<DeviceStore>,
     /// Resumable uploads, including ones left by an earlier run.
@@ -319,6 +330,12 @@ impl BridgeHandle {
         let mut outbox = self.state.outbox.lock().expect("outbox lock");
         outbox.purge_expired();
         outbox.infos()
+    }
+
+    /// Requests for the list of drops that are waiting for news right now:
+    /// roughly, the phones that have the QuickDrop page open.
+    pub fn listening(&self) -> usize {
+        self.state.waiters.count()
     }
 
     /// Withdraws a drop. Returns `false` if there is no such drop.
@@ -419,6 +436,7 @@ impl Bridge {
             config,
             handler,
             outbox: Mutex::new(outbox),
+            waiters: drops::Waiters::default(),
             devices,
             uploads,
             allowed_hosts,
@@ -452,13 +470,15 @@ impl Bridge {
     /// Serves until the listener fails.
     pub async fn run(self) -> io::Result<()> {
         let _advertisement = self.advertisement;
-        // Now and then: writes "last seen" times of paired devices, and
-        // deletes resumable uploads nobody came back for.
+        // Now and then: writes "last seen" times of paired devices, deletes
+        // resumable uploads nobody came back for, and withdraws drops whose
+        // time is up.
         let state = self.state.clone();
         let housekeeping = tokio::spawn(async move {
             let mut tick = tokio::time::interval(HOUSEKEEPING_INTERVAL);
             loop {
                 tick.tick().await;
+                state.outbox.lock().expect("outbox lock").purge_expired();
                 let state = state.clone();
                 let flushed = tokio::task::spawn_blocking(move || {
                     state.uploads.purge();
@@ -516,7 +536,7 @@ fn router(state: Shared) -> Router {
         .route("/api/v2/text", post(receive_text).layer(text_limit()))
         .route("/api/v1/outbox", get(list_outbox))
         .route("/d/{key}/{name}", get(download));
-    let router = uploads::add_routes(router);
+    let router = drops::add_routes(uploads::add_routes(router));
     let router = if state.lab.is_some() {
         lab::add_routes(router, state.clone())
     } else {
@@ -1089,6 +1109,9 @@ async fn hello(
             "range-download",
             "file-times",
             "duplicate-detection",
+            "drops",
+            "drop-ack",
+            "zip-download",
         ],
         "upload": {
             "chunk_size": uploads::CHUNK_SIZE,
@@ -1399,6 +1422,9 @@ async fn receive_text(
 
 // ---- downloads ----------------------------------------------------------
 
+/// Read buffer for files sent to a phone.
+pub(crate) const DOWNLOAD_BUFFER: usize = 1024 * 1024;
+
 #[derive(Serialize)]
 struct OutboxEntry {
     name: String,
@@ -1412,14 +1438,9 @@ struct OutboxResponse {
     files: Vec<OutboxEntry>,
 }
 
-async fn list_outbox(
-    State(state): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Result<Json<OutboxResponse>, ApiError> {
-    authorize(&state, &headers, peer)?;
-    // Build links with the host the phone used to reach us.
-    let host = headers
+/// The host the phone used to reach the bridge, for links it can follow.
+pub(crate) fn link_host(state: &AppState, headers: &HeaderMap) -> String {
+    headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .filter(|h| {
@@ -1427,7 +1448,22 @@ async fn list_outbox(
                 .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
         })
         .map(str::to_string)
-        .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
+        .unwrap_or_else(|| format!("127.0.0.1:{}", state.port))
+}
+
+/// The link that `key` unlocks. The name is only there for the phone, which
+/// saves the download under it.
+pub(crate) fn download_url(host: &str, key: &str, name: &str) -> String {
+    format!("http://{host}/d/{key}/{}", percent_encode(name))
+}
+
+async fn list_outbox(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<OutboxResponse>, ApiError> {
+    authorize(&state, &headers, peer)?;
+    let host = link_host(&state, &headers);
     let mut outbox = state.outbox.lock().expect("outbox lock");
     outbox.purge_expired();
     // Newest drop first; within a drop, the order the files were given.
@@ -1437,25 +1473,45 @@ async fn list_outbox(
         .map(|(key, file)| OutboxEntry {
             name: file.name.clone(),
             size: file.size,
-            url: format!("http://{host}/d/{key}/{}", percent_encode(&file.name)),
+            url: download_url(&host, key, &file.name),
         })
         .collect();
     Ok(Json(OutboxResponse { files }))
 }
 
-/// `GET /d/{key}/{name}`: one shared file. Supports a single byte range, so
-/// Safari can play video from the link and downloads can resume.
+/// What a download key unlocks.
+enum Unlocked {
+    File {
+        name: String,
+        path: PathBuf,
+    },
+    /// A whole drop as one archive.
+    Archive(u64),
+}
+
+/// `GET /d/{key}/{name}`: one shared file, or a whole drop as an archive.
+/// A file supports a single byte range, so Safari can play video from the
+/// link and downloads can resume.
 async fn download(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     UrlPath((key, _name)): UrlPath<(String, String)>,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (name, path) = {
+    let unlocked = {
         let mut outbox = state.outbox.lock().expect("outbox lock");
         outbox.purge_expired();
-        let file = outbox.file(&key).ok_or(ApiError::NotFound)?;
-        (file.name.clone(), file.path.clone())
+        match outbox.file(&key) {
+            Some(file) => Unlocked::File {
+                name: file.name.clone(),
+                path: file.path.clone(),
+            },
+            None => Unlocked::Archive(outbox.archive(&key).ok_or(ApiError::NotFound)?),
+        }
+    };
+    let (name, path) = match unlocked {
+        Unlocked::File { name, path } => (name, path),
+        Unlocked::Archive(id) => return drops::archive(&state, peer, id).await,
     };
     let mut file = tokio::fs::File::open(&path)
         .await
@@ -1485,36 +1541,52 @@ async fn download(
             return Ok(response);
         }
     };
-    // Only a request for the whole file counts as fetching it. Video players
-    // probe with small ranges (Safari starts with bytes=0-1) and then stream
-    // in pieces; that is a preview, not a saved copy.
-    if start == 0 && length == size {
-        state.handler.on_event(BridgeEvent::DownloadStarted {
-            peer,
-            name: name.clone(),
-            size,
-        });
-        let fetched = state
-            .outbox
-            .lock()
-            .expect("outbox lock")
-            .note_download(&key);
-        if let Some(id) = fetched {
-            state.handler.on_event(BridgeEvent::DropFetched { id });
-        }
-    }
     if start > 0 {
         file.seek(io::SeekFrom::Start(start))
             .await
             .map_err(|e| ApiError::Internal(format!("gagal membaca file: {e}")))?;
     }
 
+    let reader = ReaderStream::with_capacity(file.take(length), DOWNLOAD_BUFFER);
+    // Only the whole file counts as fetching it. Video players probe with
+    // small ranges (Safari starts with bytes=0-1) and then stream in pieces;
+    // that is a preview, not a saved copy.
+    let body = if start == 0 && length == size {
+        state.handler.on_event(BridgeEvent::DownloadStarted {
+            peer,
+            name: name.clone(),
+            size,
+        });
+        let fetched = {
+            let state = state.clone();
+            move || {
+                let done = state
+                    .outbox
+                    .lock()
+                    .expect("outbox lock")
+                    .note_download(&key);
+                if let Some(id) = done {
+                    state.handler.on_event(BridgeEvent::DropFetched { id });
+                }
+            }
+        };
+        if size == 0 {
+            // Nothing to send, so nothing to wait for.
+            fetched();
+            Body::empty()
+        } else {
+            Body::from_stream(drops::when_sent(reader, length, fetched))
+        }
+    } else {
+        Body::from_stream(reader)
+    };
+
     let disposition = format!(
         "attachment; filename=\"{}\"; filename*=UTF-8''{}",
         ascii_fallback(&name),
         percent_encode(&name)
     );
-    let mut response = Body::from_stream(ReaderStream::new(file.take(length))).into_response();
+    let mut response = body.into_response();
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(

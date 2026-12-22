@@ -216,7 +216,8 @@ impl BridgeHandler for CliBridgeHandler {
                 kind,
                 summary,
             } => println!("[{}] LAB {kind}: {summary}", peer.ip()),
-            BridgeEvent::DropFetched { id } => println!("kiriman #{id} sudah diambil seluruhnya"),
+            BridgeEvent::DropFetched { id } => println!("kiriman #{id}: semua file sudah diunduh"),
+            BridgeEvent::DropConfirmed { id, .. } => println!("kiriman #{id} tersimpan di iPhone"),
             BridgeEvent::DevicePaired { peer, id, name } => {
                 println!(
                     "[{}] \"{name}\" terhubung sebagai perangkat #{id}",

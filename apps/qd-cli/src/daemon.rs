@@ -146,6 +146,7 @@ fn print_status(status: &Status) {
     println!("  Menunggu jawaban: {} permintaan", status.pending_requests);
     println!("  Kiriman aktif   : {}", status.active_drops);
     println!("  iPhone terhubung: {} perangkat", status.paired_devices);
+    println!("  Halaman terbuka : {}", status.open_pages);
 }
 
 fn print_event(event: &ActivityEntry) {
@@ -339,10 +340,17 @@ fn print_drop(drop: &DropSummary) {
         Some(seconds) => format!("kedaluwarsa dalam {}", duration_label(seconds)),
         None => "sampai dihapus".to_string(),
     };
-    let state = if drop.fetched_items == drop.items.len() {
-        "sudah diambil".to_string()
+    let state = if drop.confirmed {
+        match drop.received_by.as_slice() {
+            [] => "tersimpan di iPhone".to_string(),
+            names => format!("tersimpan di {}", names.join(", ")),
+        }
+    } else if drop.fetched_items == drop.items.len() {
+        "sudah diunduh".to_string()
+    } else if drop.fetched_items == 0 {
+        "menunggu".to_string()
     } else {
-        format!("diambil {}/{}", drop.fetched_items, drop.items.len())
+        format!("diunduh {}/{}", drop.fetched_items, drop.items.len())
     };
     println!("#{} — {state}, {expiry}", drop.id);
     for item in &drop.items {
@@ -357,8 +365,15 @@ pub async fn push(args: PushArgs) -> anyhow::Result<()> {
         .iter()
         .map(|path| std::path::absolute(path).with_context(|| format!("{}", path.display())))
         .collect::<Result<Vec<_>, _>>()?;
-    let drop: DropSummary = client()
-        .await?
+    let mut daemon = client().await?;
+    // Pages that are open now show the drop at once. Asked before the push,
+    // because the push is what answers their waiting requests. An older
+    // daemon does not say; then the general hint is right.
+    let open_pages = daemon
+        .call::<Status>(Command::Status)
+        .await
+        .map_or(0, |status| status.open_pages);
+    let drop: DropSummary = daemon
         .call(Command::Push {
             paths,
             ttl_seconds: args.keep.then_some(0),
@@ -366,7 +381,13 @@ pub async fn push(args: PushArgs) -> anyhow::Result<()> {
         .await?;
     println!("Kiriman siap diambil iPhone:");
     print_drop(&drop);
-    println!("\nDi iPhone: buka halaman QuickDrop, atau jalankan Pintasan \"Ambil dari PC\".");
+    if open_pages > 0 {
+        println!(
+            "\nHalaman QuickDrop sedang terbuka di iPhone: kiriman ini langsung muncul di sana."
+        );
+    } else {
+        println!("\nDi iPhone: buka halaman QuickDrop, atau jalankan Pintasan \"Ambil dari PC\".");
+    }
     Ok(())
 }
 

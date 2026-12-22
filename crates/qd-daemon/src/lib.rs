@@ -275,6 +275,7 @@ impl State {
             pending_requests: self.hub.pending_count(),
             active_drops: self.bridge.drops().len(),
             paired_devices: self.bridge.devices().len(),
+            open_pages: self.bridge.listening(),
             pairing_seconds_left: self.bridge.pairing_time_left().map(|left| left.as_secs()),
         }
     }
@@ -460,6 +461,8 @@ fn drop_summary(info: &qd_iosbridge::DropInfo) -> DropSummary {
         age_seconds: info.age.as_secs(),
         expires_in_seconds: info.expires_in.map(|left| left.as_secs()),
         fetched_items: info.fetched_items(),
+        confirmed: info.confirmed,
+        received_by: info.received_by.clone(),
     }
 }
 
@@ -733,10 +736,22 @@ impl BridgeHandler for IphoneEvents {
                 format!("\"{name}\" terhubung sebagai perangkat #{id}"),
                 peer_details(peer),
             ),
+            BridgeEvent::DropConfirmed { peer, id, device } => self.hub.emit(
+                channel,
+                "drop-confirmed",
+                match device {
+                    Some(name) => format!("kiriman #{id} tersimpan di \"{name}\""),
+                    None => format!("kiriman #{id} tersimpan di iPhone"),
+                },
+                Details {
+                    drop: Some(id),
+                    ..peer_details(peer)
+                },
+            ),
             BridgeEvent::DropFetched { id } => self.hub.emit(
                 channel,
                 "drop-fetched",
-                format!("kiriman #{id} sudah diambil seluruhnya"),
+                format!("kiriman #{id}: semua file sudah diunduh"),
                 Details {
                     drop: Some(id),
                     ..Details::default()

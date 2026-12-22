@@ -141,6 +141,10 @@ pub struct Status {
     pub pending_requests: usize,
     pub active_drops: usize,
     pub paired_devices: usize,
+    /// Requests of phones waiting for news about drops right now: roughly,
+    /// the QuickDrop pages that are open.
+    #[serde(default)]
+    pub open_pages: usize,
     /// Seconds left in an open pairing window.
     pub pairing_seconds_left: Option<u64>,
 }
@@ -225,6 +229,12 @@ pub struct DropSummary {
     pub age_seconds: u64,
     pub expires_in_seconds: Option<u64>,
     pub fetched_items: usize,
+    /// A phone said it saved the drop.
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Names of the paired devices that said so.
+    #[serde(default)]
+    pub received_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
